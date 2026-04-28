@@ -35,6 +35,11 @@ class VisionAPIClient:
         
         self._danger_callback: Optional[Callable[[Dict[str, Any]], None]] = None
         self._check_interval = 5  # 默认每5秒检查一次
+        self._current_interval = self._check_interval
+        self._max_check_interval = 60
+        self._consecutive_failures = 0
+        self._last_error_log_time = 0
+        self._error_log_interval = 30
 
         # 存储最新的视觉数据用于UI展示
         self._latest_vision_data: List[Dict[str, Any]] = []
@@ -54,6 +59,7 @@ class VisionAPIClient:
     def set_check_interval(self, interval_seconds: int):
         """设置检查间隔（秒）"""
         self._check_interval = max(1, interval_seconds)
+        self._current_interval = self._check_interval
         
     def _fetch_vision_data(self) -> Optional[List[Dict[str, Any]]]:
         """从视觉API获取数据"""
@@ -62,20 +68,37 @@ class VisionAPIClient:
             if response.status_code == 200:
                 data = response.json()
                 if data.get("success") and data.get("code") == 0:
+                    self._record_success()
                     vision_list = data.get("data", {}).get("list", [])
                     self.log(f"获取到视觉数据 {len(vision_list)} 条")
                     return vision_list
                 else:
-                    self.log(f"API返回错误: {data}")
+                    self._record_failure(f"API返回错误: {data}")
             else:
-                self.log(f"HTTP错误: {response.status_code}")
+                self._record_failure(f"HTTP错误: {response.status_code}")
         except requests.exceptions.Timeout:
-            self.log("请求超时")
+            self._record_failure("请求超时")
         except requests.exceptions.RequestException as e:
-            self.log(f"请求异常: {e}")
+            self._record_failure(f"请求异常: {e}")
         except Exception as e:
-            self.log(f"获取数据失败: {e}")
+            self._record_failure(f"获取数据失败: {e}")
         return None
+
+    def _record_success(self):
+        self._consecutive_failures = 0
+        self._current_interval = self._check_interval
+
+    def _record_failure(self, message: str):
+        self._consecutive_failures += 1
+        multiplier = min(2 ** self._consecutive_failures, 12)
+        self._current_interval = min(self._max_check_interval, self._check_interval * multiplier)
+        self._log_error_throttled(f"{message}，{self._current_interval:.0f}s 后重试")
+
+    def _log_error_throttled(self, message: str):
+        now = time.time()
+        if now - self._last_error_log_time >= self._error_log_interval:
+            self._last_error_log_time = now
+            self.log(message)
     
     def _classify_category(self, imgcontent: str) -> Optional[str]:
         """根据描述内容分类，返回对应的类别"""
@@ -165,8 +188,12 @@ class VisionAPIClient:
             except Exception as e:
                 self.log(f"检查循环异常: {e}")
             
-            # 等待下一次检查
-            time.sleep(self._check_interval)
+            # 等待下一次检查。上游异常时指数退避，避免接口 5xx 时持续刷请求。
+            wait_seconds = max(1, self._current_interval)
+            elapsed = 0.0
+            while self._running and elapsed < wait_seconds:
+                time.sleep(0.2)
+                elapsed += 0.2
         
         self.log("视觉API监控线程已停止")
     

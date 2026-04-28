@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 import hashlib
 import re
 import json
+from typing import Any
 from importlib import resources
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,7 @@ from silero_vad.utils_vad import OnnxWrapper
 
 from config.settings import SOOTHING_AUDIO_DIR, PARENT_VOICE_FILE
 from config.settings import SOOTHING_COMMANDS_CHANNEL
+from core.local_tts import speak_text_locally
 
 
 class VadModelAdapter:
@@ -241,6 +243,7 @@ class IntegratedVoiceAssistant:
         self.asr_api_url = self.asr_config["api_url"]
         self.tts_api_url = self.tts_config["api_url"]
         self.target_voice = self.tts_config["voice"]
+        self.local_tts_fallback_enabled = bool(self.tts_config.get("local_fallback_enabled", False))
 
         intr = self.config.get("interruption", {})
         self.interruption_enabled = intr.get("enabled", True)
@@ -356,6 +359,23 @@ class IntegratedVoiceAssistant:
         self.log(f"[IDENTITY] 切换到身份: {self.current_identity_name}")
         self.log(f"[IDENTITY] 音色: {self.current_voice_id}")
         self.log(f"[IDENTITY] 提示词长度: {len(self.current_system_prompt)}")
+
+    def _test_service_connectivity(self):
+        """快速测试 ASR/TTS/LLM HTTP 服务，避免启动后静默不可用。"""
+        checks = [
+            ("ASR", self.asr_api_url),
+            ("TTS", self.tts_api_url),
+            ("LLM", self.llm_config.get("api_url", "")),
+        ]
+        for name, url in checks:
+            if not url:
+                self.log(f"[服务测试] {name}: 未配置URL")
+                continue
+            try:
+                response = requests.get(url.rsplit("/", 1)[0] if name != "ASR" else url, timeout=3)
+                self.log(f"[服务测试] {name}: HTTP {response.status_code}")
+            except requests.RequestException as e:
+                self.log(f"[服务测试] {name}: 请求失败 {e}")
 
     def _detect_wake_word(self, text: str) -> bool:
         if not text:
@@ -631,19 +651,20 @@ class IntegratedVoiceAssistant:
         self.cache_dir = Path(self.config.get("system", {}).get("audio_cache_dir", "cache/audio"))
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-    def _tts_cache_key(self, text: str) -> str:
+    def _tts_cache_key(self, text: str, tts_params: dict[str, Any] | None = None) -> str:
         norm = (text or "").strip()
-        raw = f"{self.target_voice}|{self.tts_ref_sr}|{norm}".encode("utf-8")
+        params = json.dumps(tts_params or {}, ensure_ascii=False, sort_keys=True)
+        raw = f"{self.target_voice}|{self.tts_ref_sr}|{params}|{norm}".encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
     def _tts_cache_path(self, key: str) -> Path:
         return self.cache_dir / f"{key}.wav"
 
-    def _get_cached_tts(self, text: str):
+    def _get_cached_tts(self, text: str, tts_params: dict[str, Any] | None = None):
         norm = (text or "").strip()
         if not norm:
             return None
-        key = self._tts_cache_key(norm)
+        key = self._tts_cache_key(norm, tts_params)
         hit = self.tts_cache.get(key)
         if hit:
             return hit
@@ -671,11 +692,11 @@ class IntegratedVoiceAssistant:
                 except Exception:
                     pass
 
-    def _put_cached_tts(self, text: str, audio_bytes: bytes):
+    def _put_cached_tts(self, text: str, audio_bytes: bytes, tts_params: dict[str, Any] | None = None):
         norm = (text or "").strip()
         if not norm or not audio_bytes:
             return
-        key = self._tts_cache_key(norm)
+        key = self._tts_cache_key(norm, tts_params)
         self.tts_cache[key] = audio_bytes
 
         self._clean_old_cache()
@@ -961,29 +982,39 @@ class IntegratedVoiceAssistant:
             if self._stream_speaker_task:
                 await self._stream_speaker_task
 
-    async def _single_tts_request(self, text: str):
+    async def _single_tts_request(self, text: str, tts_params: dict[str, Any] | None = None):
         text = (text or "").strip()
         if not text:
             return None
 
         allow_disk_cache = text in self.tts_disk_cache_whitelist
-        cached = self._get_cached_tts(text)
+        cached = self._get_cached_tts(text, tts_params)
         if cached:
             return cached
 
         async def _request_once():
-            payload = {
+            base_payload = {
                 "input": text,
                 "voice": self.target_voice,
                 "response_format": self.tts_config.get("response_format", "wav"),
                 "sample_rate": int(self.tts_config.get("sample_rate", 24000)),
             }
+            expressive_params = {
+                key: value
+                for key, value in (tts_params or {}).items()
+                if key in {"speed", "emotion", "style", "pitch"} and value is not None
+            }
+            payload = {**base_payload, **expressive_params}
             # 减少TTS请求超时时间，从8秒减少到3秒
             timeout = aiohttp.ClientTimeout(total=self.tts_config.get("timeout", 3))
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(self.tts_api_url, json=payload) as resp:
                     if resp.status == 200:
                         return await resp.read()
+                if expressive_params:
+                    async with session.post(self.tts_api_url, json=base_payload) as resp:
+                        if resp.status == 200:
+                            return await resp.read()
                     return None
 
         # 对于唤醒词回复，减少重试次数，加快响应速度
@@ -1010,11 +1041,17 @@ class IntegratedVoiceAssistant:
             return None
 
         if allow_disk_cache:
-            self._put_cached_tts(text, audio)
+            self._put_cached_tts(text, audio, tts_params)
         else:
-            self.tts_cache[self._tts_cache_key(text)] = audio
+            self.tts_cache[self._tts_cache_key(text, tts_params)] = audio
 
         return audio
+
+    async def _speak_local_fallback_async(self, text: str) -> bool:
+        if not self.local_tts_fallback_enabled:
+            self.log("本地TTS兜底已关闭，保持原远程TTS声色")
+            return False
+        return await asyncio.to_thread(speak_text_locally, text, self.log)
 
     async def _prewarm_tts_prompts(self):
         prompts = [
@@ -1070,8 +1107,10 @@ class IntegratedVoiceAssistant:
                                 await audio_queue.put(await resp.read())
                             else:
                                 self.log(f"TTS合成失败: {resp.status}")
+                                await self._speak_local_fallback_async(text)
                     except Exception as e:
                         self.log(f"TTS网络异常: {e}")
+                        await self._speak_local_fallback_async(text)
                         await asyncio.sleep(0.1)
             except Exception as e:
                 self.log(f"tts_worker异常: {e}")
@@ -1155,6 +1194,8 @@ class IntegratedVoiceAssistant:
                 prompt_audio = await self._single_tts_request(self.interruption_prompt)
                 if prompt_audio:
                     await self._play_audio_bytes(prompt_audio, allow_interrupt=False)
+                else:
+                    await self._speak_local_fallback_async(self.interruption_prompt)
             finally:
                 self._playing_interrupt_prompt = False
                 # 确保is_speaking状态正确重置，允许录音继续
@@ -1253,6 +1294,7 @@ class IntegratedVoiceAssistant:
                     audio = await self._single_tts_request(chunk)
                     if not audio:
                         self.log(f"TTS失败: {chunk[:15]}...")
+                        await self._speak_local_fallback_async(chunk)
                         continue
 
                     await self._play_audio_bytes(audio, allow_interrupt=True)
@@ -1281,6 +1323,8 @@ class IntegratedVoiceAssistant:
                 prompt_audio = await self._single_tts_request(self.interruption_prompt)
                 if prompt_audio:
                     await self._play_audio_bytes(prompt_audio, allow_interrupt=False)
+                else:
+                    await self._speak_local_fallback_async(self.interruption_prompt)
             except Exception as e:
                 self.log(f"播放提示出错: {e}")
             finally:
@@ -1442,12 +1486,27 @@ class IntegratedVoiceAssistant:
 
 
 class VoiceAgent:
-    def __init__(self, redis_client, log_callback, tts_provider=None):
+    def __init__(self, redis_client, log_callback, tts_provider=None, config_path=None):
         self.redis_client = redis_client
         self.log_callback = log_callback
         self.tts_provider = tts_provider
+        self.config_path = config_path or str(Path(__file__).resolve().parents[1] / "config.json")
+        self.tts_config, self.default_voice_id = self._load_standalone_tts_config()
+        self.local_tts_fallback_enabled = bool(self.tts_config.get("local_fallback_enabled", False))
         self.is_playing = False
         self.play_thread = None
+        self.scene_audio_thread = None
+        self.scene_audio_stop_event = threading.Event()
+        self.scene_mixer = None
+        self.scene_audio_lock = threading.RLock()
+        self.tts_playback_lock = threading.Lock()
+        self.state_audio_generation = 0
+        self.scene_audio_cache_dir = Path(__file__).resolve().parents[1] / "cache" / "scene_audio"
+        self.scene_audio_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.current_scene_audio_path = None
+        self.current_scene_audio_state_id = None
+        self.current_scene_audio_config = None
+        self.paused_scene_audio_config = None
         self.log("VoiceAgent initialized.")
 
     def log(self, message):
@@ -1459,28 +1518,71 @@ class VoiceAgent:
     def start_thread(self):
         self.log("VoiceAgent thread started.")
 
+    def _load_standalone_tts_config(self):
+        default_tts_config = {
+            "api_url": "http://223.247.96.246:30028/v1/audio/generate_speech",
+            "voice": "001",
+            "response_format": "wav",
+            "sample_rate": 24000,
+            "timeout": 8,
+        }
+        default_voice_id = "001"
+        try:
+            if os.path.exists(self.config_path):
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    config = json.load(f)
+                default_tts_config.update(config.get("tts", {}))
+                identities = config.get("identities", {})
+                default_identity = identities.get("default", "nanny")
+                for item in identities.get("list", []):
+                    if item.get("id") == default_identity:
+                        default_voice_id = item.get("voice_id", default_voice_id)
+                        break
+        except Exception as e:
+            self.log(f"读取独立TTS配置失败，将使用默认配置: {e}")
+        return default_tts_config, default_voice_id
+
     def handle_soothing_command(self, command_data):
         self.log(f"Received soothing command: {command_data}")
 
         command = command_data.get("command")
         state_id = command_data.get("state_id", "unknown")
+        scene_audio = command_data.get("scene_audio", {})
+        generation, pending_scene_audio = self._prepare_scene_audio(scene_audio, state_id)
         
         if command == "play_text_to_speech":
             text = command_data.get("text", "")
-            self._play_text_to_speech(text, state_id)
+            self._play_text_to_speech(
+                text,
+                state_id,
+                command_data.get("tts_params", {}),
+                generation=generation,
+                pending_scene_audio=pending_scene_audio,
+            )
         elif command == "play_music":
+            self._apply_prepared_scene_audio(generation, pending_scene_audio, state_id)
             self._play_music(state_id)
         elif command == "play_white_noise":
+            self._apply_prepared_scene_audio(generation, pending_scene_audio, state_id)
             fallback_tts = command_data.get("fallback_tts", "")
             self._play_white_noise(fallback_tts, state_id)
         elif command == "play_parent_voice":
+            self._apply_prepared_scene_audio(generation, pending_scene_audio, state_id)
             self._play_parent_voice()
         else:
             self.log(f"Unknown command: {command}")
 
-    def _play_text_to_speech(self, text, state_id="unknown"):
+    def _play_text_to_speech(
+        self,
+        text,
+        state_id="unknown",
+        tts_params=None,
+        generation=None,
+        pending_scene_audio=None,
+    ):
         self.log(f"Playing TTS for state '{state_id}': {text}")
         if not text:
+            self._apply_prepared_scene_audio(generation, pending_scene_audio, state_id)
             return
 
         def play_tts():
@@ -1492,24 +1594,279 @@ class VoiceAgent:
                     loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(loop)
                     try:
-                        audio_bytes = loop.run_until_complete(self.tts_provider._single_tts_request(text))
+                        audio_bytes = loop.run_until_complete(
+                            self.tts_provider._single_tts_request(text, tts_params or {})
+                        )
                     finally:
                         loop.close()
+                else:
+                    audio_bytes = self._single_tts_request_standalone(text, tts_params or {})
 
                 if audio_bytes:
                     with io.BytesIO(audio_bytes) as f:
                         data, samplerate = sf.read(f, dtype="float32")
-                    sd.play(data, samplerate)
-                    sd.wait()
+                    data = self._apply_tts_playback_params(data, tts_params or {})
+                    with self.tts_playback_lock:
+                        if generation is not None and generation != self.state_audio_generation:
+                            return
+                        sd.stop()
+                        sd.play(data, samplerate)
+                        sd.wait()
                     self.log(f"TTS播放完成: '{text}' (state: {state_id})")
                 else:
-                    self.log(f"❌ TTS生成失败: '{text}'")
+                    if self._speak_local_fallback(text):
+                        self.log(f"本地TTS兜底播放完成: '{text}' (state: {state_id})")
+                    else:
+                        self.log(f"❌ TTS生成失败: '{text}'")
             except Exception as e:
                 self.log(f"TTS播放错误: {e}")
             finally:
                 self.is_playing = False
+                self._apply_prepared_scene_audio(generation, pending_scene_audio, state_id)
 
         threading.Thread(target=play_tts, daemon=True).start()
+
+    def _apply_tts_playback_params(self, data, tts_params):
+        """Use playback gain for volume changes to avoid time-stretch distortion."""
+        try:
+            volume = float((tts_params or {}).get("volume", 1.0))
+        except (TypeError, ValueError):
+            volume = 1.0
+        volume = max(0.0, min(1.0, volume))
+        return np.asarray(data, dtype=np.float32) * volume
+
+    def _single_tts_request_standalone(self, text, tts_params=None):
+        api_url = self.tts_config.get("api_url", "")
+        if not api_url:
+            self.log("❌ 未配置TTS接口，无法播放LangGraph安抚语音")
+            return None
+
+        base_payload = {
+            "input": text,
+            "voice": self.tts_config.get("voice") or self.default_voice_id,
+            "response_format": self.tts_config.get("response_format", "wav"),
+            "sample_rate": int(self.tts_config.get("sample_rate", 24000)),
+        }
+        expressive_params = {
+            key: value
+            for key, value in (tts_params or {}).items()
+            if key in {"speed", "emotion", "style", "pitch"} and value is not None
+        }
+        payload = {**base_payload, **expressive_params}
+        try:
+            response = requests.post(api_url, json=payload, timeout=int(self.tts_config.get("timeout", 8)))
+            if response.status_code == 200:
+                return response.content
+            if expressive_params:
+                response = requests.post(api_url, json=base_payload, timeout=int(self.tts_config.get("timeout", 8)))
+                if response.status_code == 200:
+                    return response.content
+            self.log(f"❌ 独立TTS接口失败: HTTP {response.status_code}")
+        except requests.RequestException as e:
+            self.log(f"❌ 独立TTS请求异常: {e}")
+        return None
+
+    async def _speak_local_fallback_async(self, text: str) -> bool:
+        if not self.local_tts_fallback_enabled:
+            self.log("本地TTS兜底已关闭，保持原远程TTS声色")
+            return False
+        return await asyncio.to_thread(speak_text_locally, text, self.log)
+
+    def _speak_local_fallback(self, text: str) -> bool:
+        if not self.local_tts_fallback_enabled:
+            self.log("本地TTS兜底已关闭，保持原远程TTS声色")
+            return False
+        return speak_text_locally(text, self.log)
+
+    def _resolve_scene_audio_path(self, file_path):
+        if not file_path:
+            return ""
+        path = Path(file_path)
+        if path.is_absolute():
+            return str(path)
+        return str(Path(__file__).resolve().parents[1] / path)
+
+    def stop_scene_audio(self):
+        with self.scene_audio_lock:
+            self.state_audio_generation += 1
+            self._stop_scene_audio(clear_state=True)
+
+    def pause_scene_audio(self):
+        with self.scene_audio_lock:
+            if self.current_scene_audio_config:
+                self.paused_scene_audio_config = dict(self.current_scene_audio_config)
+            try:
+                if self.scene_mixer:
+                    self.scene_mixer.music.pause()
+                    return
+            except Exception as e:
+                self.log(f"暂停场景音频失败: {e}")
+            self._stop_scene_audio(clear_state=False)
+
+    def resume_scene_audio(self):
+        with self.scene_audio_lock:
+            try:
+                if self.scene_mixer and self.current_scene_audio_path:
+                    self.scene_mixer.music.unpause()
+                    return
+            except Exception as e:
+                self.log(f"恢复场景音频失败: {e}")
+
+            if self.paused_scene_audio_config:
+                scene_audio = dict(self.paused_scene_audio_config)
+                state_id = self.current_scene_audio_state_id or "voice_resume"
+                self.current_scene_audio_state_id = None
+                self._apply_scene_audio(scene_audio, state_id)
+
+    def _stop_scene_audio(self, clear_state=True):
+        self.scene_audio_stop_event.set()
+        try:
+            if self.scene_mixer:
+                self.scene_mixer.music.stop()
+        except Exception as e:
+            self.log(f"停止场景音频失败: {e}")
+        self.current_scene_audio_path = None
+        if clear_state:
+            self.current_scene_audio_state_id = None
+            self.current_scene_audio_config = None
+
+    def _scene_audio_signature(self, scene_audio):
+        if not isinstance(scene_audio, dict):
+            return ("none", "", False)
+        return (
+            scene_audio.get("type", "none"),
+            self._resolve_scene_audio_path(scene_audio.get("file_path", "")),
+            bool(scene_audio.get("loop", False)),
+        )
+
+    def _prepare_scene_audio(self, scene_audio, state_id="unknown"):
+        with self.scene_audio_lock:
+            self.state_audio_generation += 1
+            generation = self.state_audio_generation
+
+            if not isinstance(scene_audio, dict):
+                return generation, None
+
+            audio_type = scene_audio.get("type", "none")
+            new_signature = self._scene_audio_signature(scene_audio)
+            old_signature = self._scene_audio_signature(self.current_scene_audio_config)
+            if self.current_scene_audio_state_id == state_id and new_signature == old_signature:
+                return generation, None
+
+            self._stop_scene_audio(clear_state=(audio_type == "none"))
+            if audio_type == "none":
+                self.current_scene_audio_state_id = state_id
+                self.current_scene_audio_config = dict(scene_audio)
+                return generation, None
+
+            return generation, dict(scene_audio)
+
+    def _apply_prepared_scene_audio(self, generation, scene_audio, state_id="unknown"):
+        if not scene_audio:
+            return
+        with self.scene_audio_lock:
+            if generation is not None and generation != self.state_audio_generation:
+                return
+            self._apply_scene_audio(scene_audio, state_id)
+
+    def _ensure_scene_mixer(self):
+        if self.scene_mixer:
+            return self.scene_mixer
+        try:
+            import pygame
+
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            self.scene_mixer = pygame.mixer
+            return self.scene_mixer
+        except Exception as e:
+            self.log(f"场景音频播放器初始化失败: {e}")
+            return None
+
+    def _scene_audio_cache_path(self, file_path):
+        try:
+            path = Path(file_path)
+            stat = path.stat()
+            raw = f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode("utf-8")
+        except OSError:
+            raw = str(file_path).encode("utf-8")
+        return self.scene_audio_cache_dir / f"{hashlib.sha256(raw).hexdigest()}.wav"
+
+    def _convert_scene_audio_to_pcm16(self, file_path):
+        cache_path = self._scene_audio_cache_path(file_path)
+        if cache_path.exists():
+            return str(cache_path)
+
+        data, samplerate = sf.read(file_path, dtype="float32", always_2d=True)
+        if data.size == 0:
+            raise ValueError("音频文件为空")
+        data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+        data = np.clip(data, -1.0, 1.0)
+        sf.write(str(cache_path), data, samplerate, format="WAV", subtype="PCM_16")
+        return str(cache_path)
+
+    def _load_scene_audio_for_mixer(self, mixer, file_path):
+        try:
+            mixer.music.load(file_path)
+            return file_path
+        except Exception as first_error:
+            try:
+                converted_path = self._convert_scene_audio_to_pcm16(file_path)
+                mixer.music.load(converted_path)
+                self.log(f"场景音频已转换为兼容PCM格式: {converted_path}")
+                return converted_path
+            except Exception as convert_error:
+                raise RuntimeError(f"{first_error}; PCM兼容转换失败: {convert_error}") from convert_error
+
+    def _apply_scene_audio(self, scene_audio, state_id="unknown"):
+        with self.scene_audio_lock:
+            return self._apply_scene_audio_unlocked(scene_audio, state_id)
+
+    def _apply_scene_audio_unlocked(self, scene_audio, state_id="unknown"):
+        if not isinstance(scene_audio, dict):
+            return
+
+        audio_type = scene_audio.get("type", "none")
+        new_signature = self._scene_audio_signature(scene_audio)
+        old_signature = self._scene_audio_signature(self.current_scene_audio_config)
+        if self.current_scene_audio_state_id == state_id and new_signature == old_signature:
+            return
+
+        if audio_type == "none":
+            self._stop_scene_audio(clear_state=True)
+            self.current_scene_audio_state_id = state_id
+            self.current_scene_audio_config = dict(scene_audio)
+            return
+
+        file_path = self._resolve_scene_audio_path(scene_audio.get("file_path", ""))
+        if not file_path or not os.path.exists(file_path):
+            self.log(f"场景音频文件不存在，已跳过: {file_path or '(空)'}")
+            self.current_scene_audio_state_id = state_id
+            self.current_scene_audio_config = dict(scene_audio)
+            return
+
+        should_loop = bool(scene_audio.get("loop", False))
+        volume = max(0.0, min(1.0, float(scene_audio.get("volume", 1.0))))
+
+        self._stop_scene_audio(clear_state=False)
+        mixer = self._ensure_scene_mixer()
+        if not mixer:
+            return
+
+        self.current_scene_audio_path = file_path
+        self.current_scene_audio_state_id = state_id
+        self.current_scene_audio_config = dict(scene_audio)
+        self.paused_scene_audio_config = None
+
+        try:
+            self._load_scene_audio_for_mixer(mixer, file_path)
+            mixer.music.set_volume(volume)
+            mixer.music.play(-1 if should_loop else 0)
+            self.log(f"场景音频开始播放: {file_path}")
+        except Exception as e:
+            self.log(f"场景音频播放失败: {e}")
+            if self.current_scene_audio_path == file_path:
+                self.current_scene_audio_path = None
 
     def _play_music(self, state_id="unknown"):
         self.log(f"Playing soothing music for state '{state_id}'.")

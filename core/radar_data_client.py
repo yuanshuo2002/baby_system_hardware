@@ -30,6 +30,11 @@ class RadarDataClient:
         self._thread = None
         self._last_data = None
         self._update_interval = 5  # 5秒更新一次
+        self._current_interval = self._update_interval
+        self._max_update_interval = 60
+        self._consecutive_failures = 0
+        self._last_error_log_time = 0
+        self._error_log_interval = 30
     
     def log(self, message: str):
         """日志记录"""
@@ -91,8 +96,9 @@ class RadarDataClient:
             except Exception as e:
                 self.log(f"❌ 获取毫米波数据失败: {e}")
             
-            # 等待下一次更新
-            for _ in range(self._update_interval * 10):
+            # 等待下一次更新。接口异常时会指数退避，避免持续打坏上游服务。
+            wait_seconds = int(max(1, self._current_interval))
+            for _ in range(wait_seconds * 10):
                 if not self._running:
                     break
                 time.sleep(0.1)
@@ -100,16 +106,17 @@ class RadarDataClient:
     def _fetch_data(self) -> Optional[Dict]:
         """从API获取数据"""
         try:
-            print("[RadarDataClient] 正在请求API...")
             response = requests.get(self.api_url, timeout=10)
-            print(f"[RadarDataClient] API响应状态码: {response.status_code}")
+            if response.status_code >= 500:
+                self._record_failure(f"HTTP {response.status_code}: 上游雷达服务暂不可用")
+                return None
             response.raise_for_status()
             data = response.json()
-            print(f"[RadarDataClient] API响应数据: {data}")
             
             if data.get("success") and data.get("code") == 0:
                 data_list = data.get("data_list", [])
                 if data_list:
+                    self._record_success()
                     # 返回最新的一条数据
                     latest_data = data_list[-1]
                     
@@ -125,27 +132,44 @@ class RadarDataClient:
                             
                             # 如果数据超过1小时，标记为历史数据
                             if time_diff.total_seconds() > 3600:
-                                print(f"[RadarDataClient] 警告: 数据是历史数据，时间戳: {timestamp}")
+                                self._log_error_throttled(f"警告: 数据是历史数据，时间戳: {timestamp}")
                                 latest_data['is_historical'] = True
                             else:
                                 latest_data['is_historical'] = False
                         except Exception as e:
-                            print(f"[RadarDataClient] 解析时间戳失败: {e}")
+                            self._log_error_throttled(f"解析时间戳失败: {e}")
                             latest_data['is_historical'] = True
                     else:
                         latest_data['is_historical'] = True
                     
-                    print(f"[RadarDataClient] 获取到毫米波数据: 心率={latest_data.get('heart_rate')}, 呼吸率={latest_data.get('breath_rate')}, 时间戳={timestamp}")
+                    self.log(f"获取到毫米波数据: 心率={latest_data.get('heart_rate')}, 呼吸率={latest_data.get('breath_rate')}")
                     return latest_data
             else:
-                print(f"[RadarDataClient] API返回错误: {data.get('message')}")
+                self._record_failure(f"API返回错误: {data.get('message')}")
         except Exception as e:
-            print(f"[RadarDataClient] 请求API失败: {e}")
+            self._record_failure(f"请求API失败: {e}")
         
         return None
+
+    def _record_success(self):
+        self._consecutive_failures = 0
+        self._current_interval = self._update_interval
+
+    def _record_failure(self, message: str):
+        self._consecutive_failures += 1
+        multiplier = min(2 ** self._consecutive_failures, 12)
+        self._current_interval = min(self._max_update_interval, self._update_interval * multiplier)
+        self._log_error_throttled(f"{message}，{self._current_interval:.0f}s 后重试")
+
+    def _log_error_throttled(self, message: str):
+        now = time.time()
+        if now - self._last_error_log_time >= self._error_log_interval:
+            self._last_error_log_time = now
+            self.log(message)
     
     def set_update_interval(self, interval: int):
         """设置更新间隔（秒）"""
         if interval > 0:
             self._update_interval = interval
+            self._current_interval = interval
             self.log(f"更新间隔已设置为 {interval} 秒")

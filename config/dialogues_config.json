@@ -1,0 +1,285 @@
+{
+  "version": 1,
+  "description": "智能婴儿监护系统九种状态随机台词库；environment 预留给第二阶段环境音效配置。",
+  "states": {
+    "deep_sleep": {
+      "name": "熟睡",
+      "dialogues": [
+        "宝贝睡得真香，继续甜甜地做个好梦吧。",
+        "小宝贝呼吸稳稳的，像小云朵一样安静。",
+        "乖乖睡吧，温柔的夜晚一直陪着你。",
+        "宝宝睡得很踏实，爸爸妈妈都很安心。",
+        "小小的梦乡已经打开啦，宝贝慢慢睡。",
+        "月亮轻轻看着你，宝贝继续安心睡觉。",
+        "宝宝现在很放松，身体正在好好休息。",
+        "睡得这么香，明天一定更有精神。",
+        "小被子盖好了，宝贝安心睡吧。",
+        "安安静静睡一觉，醒来又是开心的一天。"
+      ],
+      "environment": {
+        "audio": {
+          "type": "white_noise",
+          "file_path": "soothing_audio/white_noise_sleep.wav",
+          "loop": true,
+          "volume": 0.3
+        },
+        "tts_params": {
+          "volume": 0.6,
+          "speed": 1.0,
+          "emotion": "calm",
+          "style": "whisper",
+          "pitch": "low"
+        }
+      },
+      "file": "config/dialogues_deep_sleep.json"
+    },
+    "side_tummy_sleep": {
+      "name": "侧睡趴睡",
+      "dialogues": [
+        "宝贝现在的睡姿需要看一看，保持呼吸顺畅最重要哦。",
+        "小宝贝，轻轻调整一下姿势，会睡得更舒服。",
+        "宝宝侧着或趴着睡啦，请家人温柔确认一下。",
+        "宝贝乖，我们换个更安全的小姿势吧。",
+        "小身体要舒舒服服的，呼吸顺顺的才安心。",
+        "宝宝睡得很好，也要注意小脸不要被压住哦。",
+        "轻轻翻一翻，宝贝会睡得更安稳。",
+        "请看一下宝宝的睡姿，让小鼻子呼吸更轻松。",
+        "宝贝别怕，慢慢调整到舒服安全的位置。",
+        "小宝贝正在睡觉，家人帮忙确认一下姿势就好。"
+      ],
+      "environment": {
+        "audio": {
+          "type": "none",
+          "file_path": "",
+          "loop": false,
+          "volume": 0.0
+        },
+        "tts_params": {
+          "volume": 0.55,
+          "speed": 0.95,
+          "emotion": "gentle_reminder",
+          "style": "soft_alert",
+          "pitch": "normal"
+        }
+      },
+      "file": "config/dialogues_side_tummy_sleep.json"
+    },
+    "just_wake_up": {
+      "name": "刚睡醒",
+      "dialogues": [
+        "宝贝醒啦，早安呀，小太阳。",
+        "小宝贝睁开眼睛啦，慢慢醒，不着急。",
+        "睡醒啦，今天也要元气满满哦。",
+        "宝宝刚刚醒来，我们轻轻陪你适应一下。",
+        "早上好呀，宝贝睡得舒服吗？",
+        "小懒虫醒啦，给你一个温柔的问候。",
+        "宝贝醒了，可以慢慢伸伸小手小脚。",
+        "新的一天开始啦，小宝贝真可爱。",
+        "刚睡醒的小脸最软乎啦，慢慢来哦。",
+        "宝贝醒来啦，爸爸妈妈马上关注你。"
+      ],
+      "environment": {
+        "audio": {
+          "type": "none",
+          "file_path": "",
+          "loop": false,
+          "volume": 0.0
+        },
+        "tts_params": {
+          "volume": 0.55,
+          "speed": 0.92,
+          "emotion": "warm",
+          "style": "soft",
+          "pitch": "normal"
+        }
+      },
+      "file": "config/dialogues_just_wake_up.json"
+    },
+    "sit_up": {
+      "name": "坐起",
+      "dialogues": [
+        "哇，宝贝坐起来啦，真棒！",
+        "小宝贝越来越有力量了，坐得真稳。",
+        "宝宝会坐啦，给你轻轻鼓掌。",
+        "坐起来看世界，宝贝真厉害。",
+        "小身体支撑得很好，继续慢慢练习哦。",
+        "宝贝坐姿真可爱，成长又进步一点点。",
+        "你正在学会新的本领，太棒啦。",
+        "宝宝坐起来了，记得周围要安全哦。",
+        "小宝贝的平衡感越来越好啦。",
+        "真是勇敢的小朋友，坐起来探索世界啦。"
+      ],
+      "environment": {
+        "audio": {
+          "type": "none",
+          "file_path": "",
+          "loop": false,
+          "volume": 0.0
+        },
+        "tts_params": {
+          "volume": 0.6,
+          "speed": 1.0,
+          "emotion": "encouraging",
+          "style": "gentle",
+          "pitch": "normal"
+        }
+      },
+      "file": "config/dialogues_sit_up.json"
+    },
+    "roll_over": {
+      "name": "翻身",
+      "dialogues": [
+        "宝贝翻身啦，动作真灵活。",
+        "小宝贝会翻身了，成长得真快呀。",
+        "翻一翻，动一动，宝宝越来越有劲儿。",
+        "这个翻身很棒，给宝贝一个温柔表扬。",
+        "宝宝的小身体正在练习协调能力呢。",
+        "翻身成功啦，真是可爱的小运动员。",
+        "宝贝翻得真好，注意周围安全哦。",
+        "小手小脚配合得很好，继续加油。",
+        "宝宝正在练本领，越来越棒啦。",
+        "翻身小能手上线啦，爸爸妈妈看到会很开心。"
+      ],
+      "environment": {
+        "audio": {
+          "type": "none",
+          "file_path": "",
+          "loop": false,
+          "volume": 0.0
+        },
+        "tts_params": {
+          "volume": 0.6,
+          "speed": 1.0,
+          "emotion": "encouraging",
+          "style": "gentle",
+          "pitch": "normal"
+        }
+      },
+      "file": "config/dialogues_roll_over.json"
+    },
+    "stand_up": {
+      "name": "站立",
+      "dialogues": [
+        "宝贝站起来啦，真是大进步！",
+        "小宝贝扶着站得很好，要注意安全哦。",
+        "哇，宝宝变高高啦，真厉害。",
+        "站起来看世界，宝贝真勇敢。",
+        "小腿很有力量，不过旁边要有人看护哦。",
+        "宝贝站得真棒，慢慢来，不着急。",
+        "这是成长的小里程碑，值得记录下来。",
+        "宝宝站起来了，周围要保持柔软安全。",
+        "小小探索家站起来啦，真让人开心。",
+        "宝贝很努力，爸爸妈妈一定为你骄傲。"
+      ],
+      "environment": {
+        "audio": {
+          "type": "none",
+          "file_path": "",
+          "loop": false,
+          "volume": 0.0
+        },
+        "tts_params": {
+          "volume": 0.65,
+          "speed": 1.02,
+          "emotion": "warm_caution",
+          "style": "encouraging",
+          "pitch": "normal"
+        }
+      },
+      "file": "config/dialogues_stand_up.json"
+    },
+    "happy_play": {
+      "name": "高兴玩耍",
+      "dialogues": [
+        "宝贝玩得真开心，笑起来像小太阳。",
+        "宝宝心情很好呀，我们一起轻轻玩一会儿。",
+        "小宝贝笑得真甜，快乐正在冒泡泡。",
+        "玩得开心也要注意不要太累哦。",
+        "宝宝的好心情被发现啦，真可爱。",
+        "小手动一动，小脚踢一踢，玩得真棒。",
+        "宝贝正在快乐探索世界呢。",
+        "今天的宝宝也是活力满满的小朋友。",
+        "笑声真好听，愿宝贝一直开心。",
+        "宝宝玩得很投入，家人可以陪你互动一下。"
+      ],
+      "environment": {
+        "audio": {
+          "type": "music",
+          "file_path": "soothing_audio/soothing_music.wav",
+          "loop": true,
+          "volume": 0.45
+        },
+        "tts_params": {
+          "volume": 0.72,
+          "speed": 1.08,
+          "emotion": "cheerful",
+          "style": "bright",
+          "pitch": "normal"
+        }
+      },
+      "file": "config/dialogues_happy_play.json"
+    },
+    "crying": {
+      "name": "哭闹",
+      "dialogues": [
+        "宝贝不哭不哭，我们在这里陪着你。",
+        "小宝贝是不是有点不舒服？我们马上看一看。",
+        "别着急，慢慢来，爸爸妈妈会照顾你的。",
+        "宝宝哭了，先轻轻安抚一下，再检查需要什么。",
+        "宝贝乖，可能是饿了、困了，或者想抱抱。",
+        "小宝贝受委屈啦，我们一起慢慢平静下来。",
+        "听见你啦，别怕，有人一直在关注你。",
+        "宝宝先深呼吸，温柔的声音陪着你。",
+        "不哭啦，小宝贝，我们马上帮你找原因。",
+        "宝贝需要关心了，请家人及时看一下。"
+      ],
+      "environment": {
+        "audio": {
+          "type": "white_noise",
+          "file_path": "soothing_audio/calm_white_noise.wav",
+          "loop": true,
+          "volume": 0.35
+        },
+        "tts_params": {
+          "volume": 0.68,
+          "speed": 0.9,
+          "emotion": "soothing",
+          "style": "comforting",
+          "pitch": "normal"
+        }
+      },
+      "file": "config/dialogues_crying.json"
+    },
+    "danger_action": {
+      "name": "危险动作",
+      "dialogues": [
+        "检测到危险动作，请立即查看宝宝情况。",
+        "宝贝现在可能不太安全，请家人马上确认。",
+        "宝宝靠近危险位置了，请及时干预。",
+        "请注意，宝宝动作风险较高，需要立即查看。",
+        "宝贝小心，家人请尽快靠近处理。",
+        "安全提醒：宝宝可能需要马上扶稳或抱回。",
+        "检测到异常危险动作，请不要延迟处理。",
+        "宝宝现在需要保护，请立即关注现场。",
+        "请检查宝宝周围环境，避免磕碰或跌落。",
+        "紧急提醒：请马上确认宝宝是否安全。"
+      ],
+      "environment": {
+        "audio": {
+          "type": "alarm",
+          "file_path": "soothing_audio/danger_alarm.wav",
+          "loop": false,
+          "volume": 1.0
+        },
+        "tts_params": {
+          "volume": 1.0,
+          "speed": 1.18,
+          "emotion": "alert",
+          "style": "serious",
+          "pitch": "high"
+        }
+      },
+      "file": "config/dialogues_danger_action.json"
+    }
+  }
+}

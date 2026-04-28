@@ -38,6 +38,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from core.env_loader import load_project_env
+from core.local_tts import speak_text_locally
 
 load_project_env(PROJECT_ROOT)
 
@@ -219,6 +220,10 @@ def speak_text_with_tts(config: dict[str, Any], text: str, log_func: Callable[[s
     tts_cfg = config.get("tts", {})
     api_url = tts_cfg.get("api_url", "")
     if not api_url:
+        if tts_cfg.get("local_fallback_enabled", False):
+            return speak_text_locally(text, log_func)
+        if log_func:
+            log_func("未配置远程TTS，且本地TTS兜底已关闭，保持原远程音色设置")
         return False
     try:
         import sounddevice as sd
@@ -231,6 +236,10 @@ def speak_text_with_tts(config: dict[str, Any], text: str, log_func: Callable[[s
         }
         response = requests.post(api_url, json=payload, timeout=int(tts_cfg.get("timeout", 8)))
         if response.status_code != 200:
+            if log_func:
+                log_func(f"远程TTS返回 HTTP {response.status_code}")
+            if tts_cfg.get("local_fallback_enabled", False):
+                return speak_text_locally(text, log_func)
             return False
         with io.BytesIO(response.content) as audio_file:
             data, fs = sf.read(audio_file, dtype="float32")
@@ -239,7 +248,9 @@ def speak_text_with_tts(config: dict[str, Any], text: str, log_func: Callable[[s
         return True
     except Exception as e:
         if log_func:
-            log_func(f"故事TTS播放失败: {e}")
+            log_func(f"远程TTS播放失败: {e}")
+        if tts_cfg.get("local_fallback_enabled", False):
+            return speak_text_locally(text, log_func)
         return False
 
 

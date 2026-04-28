@@ -1,18 +1,61 @@
-from typing import TypedDict, Literal
-from langgraph.graph import StateGraph, START, END
-from config.settings import SOOTHING_COMMANDS_CHANNEL, NOTIFICATION_COMMANDS_CHANNEL
-from config.baby_state_config import BabyStateConfig
 import time
+from typing import Any, TypedDict
 
-class SystemState(TypedDict):
-    status: Literal["idle", "monitoring", "crying_detected", "soothing", "notifying"]
-    crying_duration: float
-    last_event_time: float
+from langgraph.graph import END, START, StateGraph
+
+from config.baby_state_config import BabyStateConfig
+from config.dialogue_loader import get_random_dialogue
+from config.scene_environment import get_scene_environment
+from config.settings import NOTIFICATION_COMMANDS_CHANNEL, SOOTHING_COMMANDS_CHANNEL
+
+
+class BabyCareGraphState(TypedDict, total=False):
+    raw_event: dict[str, Any]
+    state_id: str
+    state_name: str
+    source: str
+    severity: str
+    timestamp: float
+    should_audio: bool
+    should_notify: bool
+    audio_command: dict[str, Any]
+    notification_command: dict[str, Any]
+    blocked_reason: str
+
+
+CATEGORY_TO_STATE_ID = {
+    "熟睡": "deep_sleep",
+    "侧睡趴睡": "side_tummy_sleep",
+    "刚睡醒": "just_wake_up",
+    "坐起": "sit_up",
+    "翻身": "roll_over",
+    "站立": "stand_up",
+    "高兴玩耍": "happy_play",
+    "哭闹": "crying",
+    "危险动作": "danger_action",
+}
+
+VISION_EVENT_SOURCES = {"vision_api", "camera_action_api"}
+VISION_AUDIO_STATES = {"side_tummy_sleep", "crying", "danger_action"}
+DEFAULT_DEBOUNCE_SECONDS = 15.0
+STATE_DEBOUNCE_SECONDS = {
+    "deep_sleep": 60.0,
+    "just_wake_up": 30.0,
+    "sit_up": 20.0,
+    "roll_over": 20.0,
+    "stand_up": 15.0,
+    "happy_play": 30.0,
+    "side_tummy_sleep": 15.0,
+    "crying": 15.0,
+    "danger_action": 10.0,
+}
+
 
 class LangGraphOrchestrator:
     def __init__(self, redis_client, log_callback):
         self.redis_client = redis_client
         self.log_callback = log_callback
+        self._last_dispatch_by_state: dict[str, float] = {}
         self.graph = self._build_graph()
         self.log("LangGraphOrchestrator initialized.")
 
@@ -23,161 +66,174 @@ class LangGraphOrchestrator:
             print(f"[LangGraphOrchestrator] {message}")
 
     def handle_input_event(self, event_data):
-        """处理输入事件（如视频检测结果或模拟状态触发）"""
+        """统一处理视觉、模拟和历史异常事件。"""
         self.log(f"Handling input event: {event_data}")
+        initial_state: BabyCareGraphState = {
+            "raw_event": event_data or {},
+            "timestamp": (event_data or {}).get("timestamp", time.time()),
+        }
+        result = self.graph.invoke(initial_state)
+        if result.get("blocked_reason"):
+            self.log(f"事件未触发动作: {result['blocked_reason']}")
 
-        event_type = event_data.get("event")
-        state_id = event_data.get("state_id")  # 新增: 支持直接传递状态ID
-        
-        # 兼容旧的哭泣事件
+    def _normalize_event(self, state: BabyCareGraphState) -> BabyCareGraphState:
+        raw_event = state.get("raw_event", {})
+        event_type = raw_event.get("event", "")
+        category = raw_event.get("category", "")
+        state_id = raw_event.get("state_id") or CATEGORY_TO_STATE_ID.get(category, "")
+
         if event_type == "baby_crying_long":
-            duration = event_data.get("duration_seconds", 60)
-            self._handle_baby_state("crying", event_data)
-        # 新增: 支持所有婴儿状态
-        elif state_id:
-            self._handle_baby_state(state_id, event_data)
-        else:
-            self.log(f"Unhandled event type: {event_type}")
+            state_id = "crying"
 
-    def _handle_baby_state(self, state_id: str, event_data = None):
-        """统一处理婴儿状态变化"""
-        if event_data is None:
-            event_data = {}
-        
+        source = raw_event.get("source", "unknown")
+        if category and source == "unknown":
+            source = "vision_api"
+
+        return {
+            **state,
+            "state_id": state_id,
+            "source": source,
+            "timestamp": raw_event.get("timestamp", state.get("timestamp", time.time())),
+        }
+
+    def _load_state_config(self, state: BabyCareGraphState) -> BabyCareGraphState:
+        state_id = state.get("state_id", "")
         state_config = BabyStateConfig.get_state_config(state_id)
         if not state_config:
-            self.log(f"未知的状态ID: {state_id}")
-            return
-        
-        state_name = state_config.get("name", state_id)
-        self.log(f"检测到状态: {state_name} ({state_id})")
-        
-        # 触发音频播放
-        self._trigger_audio(state_id, event_data)
-        
-        # 触发推送通知
-        if BabyStateConfig.should_notify(state_id):
-            self._trigger_notification_for_state(state_id, event_data)
+            return {**state, "blocked_reason": f"未知的状态ID: {state_id or '(空)'}"}
 
-    def _trigger_audio(self, state_id: str, event_data=None):
-        """根据状态触发音频播放"""
-        self.log(f"触发音频播放: {state_id}")
-        
+        notification = BabyStateConfig.get_notification_config(state_id)
+        return {
+            **state,
+            "state_name": state_config.get("name", state_id),
+            "severity": notification.get("severity", "info"),
+        }
+
+    def _apply_debounce(self, state: BabyCareGraphState) -> BabyCareGraphState:
+        if state.get("blocked_reason"):
+            return state
+
+        state_id = state.get("state_id", "")
+        source = state.get("source", "unknown")
+        if source == "ui_simulation":
+            return state
+
+        now = time.time()
+        cooldown = STATE_DEBOUNCE_SECONDS.get(state_id, DEFAULT_DEBOUNCE_SECONDS)
+        last_time = self._last_dispatch_by_state.get(state_id, 0)
+        if now - last_time < cooldown:
+            return {
+                **state,
+                "blocked_reason": f"{state.get('state_name', state_id)} 在 {cooldown:.0f}s 防抖窗口内",
+            }
+
+        self._last_dispatch_by_state[state_id] = now
+        return state
+
+    def _build_audio_command(self, state: BabyCareGraphState) -> BabyCareGraphState:
+        if state.get("blocked_reason"):
+            return state
+
+        state_id = state.get("state_id", "")
+        source = state.get("source", "unknown")
         audio_config = BabyStateConfig.get_audio_config(state_id)
+        scene_environment = get_scene_environment(state_id)
+        tts_params = scene_environment.get("tts_params", {})
+        scene_audio = scene_environment.get("audio", {})
         if not audio_config:
-            self.log(f"状态 {state_id} 没有音频配置")
-            return
-        
+            return {**state, "should_audio": False}
+
+        if source in VISION_EVENT_SOURCES and state_id not in VISION_AUDIO_STATES:
+            return {**state, "should_audio": False}
+
         audio_type = audio_config.get("type", "tts")
-        
-        # 构建音频命令
         if audio_type == "tts":
-            text = audio_config.get("text", audio_config.get("fallback_tts", ""))
+            fallback_text = audio_config.get("text", audio_config.get("fallback_tts", ""))
             command = {
                 "command": "play_text_to_speech",
-                "text": text,
+                "text": get_random_dialogue(state_id, fallback_text),
                 "state_id": state_id,
-                "timestamp": event_data.get("timestamp", time.time()) if event_data else time.time()
+                "scene_audio": scene_audio,
+                "tts_params": tts_params,
+                "timestamp": state.get("timestamp", time.time()),
             }
         elif audio_type == "white_noise":
             command = {
                 "command": "play_white_noise",
                 "state_id": state_id,
                 "fallback_tts": audio_config.get("fallback_tts", ""),
-                "timestamp": event_data.get("timestamp", time.time()) if event_data else time.time()
+                "scene_audio": scene_audio,
+                "tts_params": tts_params,
+                "timestamp": state.get("timestamp", time.time()),
             }
         elif audio_type == "music":
             command = {
                 "command": "play_music",
                 "state_id": state_id,
-                "timestamp": event_data.get("timestamp", time.time()) if event_data else time.time()
+                "scene_audio": scene_audio,
+                "tts_params": tts_params,
+                "timestamp": state.get("timestamp", time.time()),
             }
         else:
-            self.log(f"未知的音频类型: {audio_type}")
-            return
-        
-        self.redis_client.publish(SOOTHING_COMMANDS_CHANNEL, command)
-        self.log(f"已发送音频命令: {command}")
+            return {**state, "should_audio": False, "blocked_reason": f"未知的音频类型: {audio_type}"}
 
-    def _trigger_notification_for_state(self, state_id: str, event_data=None):
-        """根据状态触发推送通知"""
-        self.log(f"触发推送通知: {state_id}")
-        
+        return {**state, "should_audio": True, "audio_command": command}
+
+    def _build_notification_command(self, state: BabyCareGraphState) -> BabyCareGraphState:
+        if state.get("blocked_reason"):
+            return state
+
+        state_id = state.get("state_id", "")
         notification_config = BabyStateConfig.get_notification_config(state_id)
-        if not notification_config:
-            self.log(f"状态 {state_id} 没有推送配置")
-            return
-        
+        if not notification_config or not notification_config.get("enabled", False):
+            return {**state, "should_notify": False}
+
         notification_command = {
             "type": notification_config.get("type", "wechat"),
             "message": notification_config.get("message", "宝宝状态变化提醒"),
             "anomaly_type": state_id,
             "severity": notification_config.get("severity", "info"),
-            "timestamp": event_data.get("timestamp", time.time()) if event_data else time.time()
+            "timestamp": state.get("timestamp", time.time()),
         }
-        
-        self.redis_client.publish(NOTIFICATION_COMMANDS_CHANNEL, notification_command)
-        self.log(f"已发送推送命令: {notification_command}")
 
-    # 保留旧方法以兼容现有代码
-    def _trigger_soothing(self, event_data=None):
-        """触发安抚流程（兼容旧代码）"""
-        self._trigger_audio("crying", event_data)
+        return {**state, "should_notify": True, "notification_command": notification_command}
 
-    def _trigger_notification(self, duration_seconds=60):
-        """触发通知流程（兼容旧代码）"""
-        self._trigger_notification_for_state("crying", {"duration_seconds": duration_seconds})
+    def _dispatch_actions(self, state: BabyCareGraphState) -> BabyCareGraphState:
+        if state.get("blocked_reason"):
+            return state
+
+        self.log(f"LangGraph决策状态: {state.get('state_name')} ({state.get('state_id')})")
+
+        if state.get("should_audio") and state.get("audio_command"):
+            self.redis_client.publish(SOOTHING_COMMANDS_CHANNEL, state["audio_command"])
+            self.log(f"已发送音频命令: {state['audio_command']}")
+
+        if state.get("should_notify") and state.get("notification_command"):
+            self.redis_client.publish(NOTIFICATION_COMMANDS_CHANNEL, state["notification_command"])
+            self.log(f"已发送推送命令: {state['notification_command']}")
+
+        if not state.get("should_audio") and not state.get("should_notify"):
+            return {**state, "blocked_reason": f"{state.get('state_name')} 无需音频或通知动作"}
+
+        return state
 
     def _build_graph(self):
-        """构建 LangGraph 图（简化版本）"""
-        # 这是一个简化的图结构
-        # 在实际应用中，可以根据需要扩展状态和转换
-        graph = StateGraph(SystemState)
+        """构建统一的状态决策图。"""
+        graph = StateGraph(BabyCareGraphState)
 
-        # 定义节点
-        def idle_node(state: SystemState):
-            return {"status": "idle"}
+        graph.add_node("normalize_event", self._normalize_event)
+        graph.add_node("load_state_config", self._load_state_config)
+        graph.add_node("apply_debounce", self._apply_debounce)
+        graph.add_node("build_audio_command", self._build_audio_command)
+        graph.add_node("build_notification_command", self._build_notification_command)
+        graph.add_node("dispatch_actions", self._dispatch_actions)
 
-        def monitoring_node(state: SystemState):
-            return {"status": "monitoring"}
-
-        def crying_detected_node(state: SystemState):
-            return {"status": "crying_detected"}
-
-        def soothing_node(state: SystemState):
-            self._trigger_soothing()
-            return {"status": "soothing"}
-
-        def notifying_node(state: SystemState):
-            self._trigger_notification()
-            return {"status": "notifying"}
-
-        # 添加节点
-        graph.add_node("idle", idle_node)
-        graph.add_node("monitoring", monitoring_node)
-        graph.add_node("crying_detected", crying_detected_node)
-        graph.add_node("soothing", soothing_node)
-        graph.add_node("notifying", notifying_node)
-
-        # 定义转换
-        graph.add_edge(START, "idle")
-        graph.add_edge("idle", "monitoring")
-        graph.add_edge("monitoring", "crying_detected")
-        graph.add_edge("crying_detected", "soothing")
-        graph.add_edge("soothing", "notifying")
-        graph.add_edge("notifying", END)
-
-        # 条件转换（示例）
-        def should_soothe(state: SystemState):
-            return state["crying_duration"] >= 60
-
-        def should_notify(state: SystemState):
-            # 可以添加更复杂的通知逻辑
-            return True
-
-        graph.add_conditional_edges("crying_detected", should_soothe, {"soothing": "soothing"})
-        graph.add_conditional_edges("soothing", should_notify, {"notifying": "notifying"})
+        graph.add_edge(START, "normalize_event")
+        graph.add_edge("normalize_event", "load_state_config")
+        graph.add_edge("load_state_config", "apply_debounce")
+        graph.add_edge("apply_debounce", "build_audio_command")
+        graph.add_edge("build_audio_command", "build_notification_command")
+        graph.add_edge("build_notification_command", "dispatch_actions")
+        graph.add_edge("dispatch_actions", END)
 
         return graph.compile()
-
-    # 在实际使用中，可以调用 self.graph.invoke(state) 来执行图

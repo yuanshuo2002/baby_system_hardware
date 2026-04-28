@@ -2,6 +2,7 @@ import redis
 import threading
 import json
 import time
+import concurrent.futures
 
 
 class InMemoryRedisClient:
@@ -33,6 +34,7 @@ class RedisClient:
         self._subscribed_channels = set()
         self._running = False
         self._thread = None
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="RedisCallback")
         try:
             self.client = redis.StrictRedis(host=host, port=port, db=db, decode_responses=True)
             self.client.ping()
@@ -42,7 +44,7 @@ class RedisClient:
             self.client = InMemoryRedisClient()
             self.pubsub = None
             self._use_in_memory = True
-            print(f"[RedisClient] Redis unavailable, using in-memory Pub/Sub: {e}")
+            print(f"[RedisClient] Redis 未连接，已切换到本地内存 Pub/Sub（仅当前进程内有效）: {e}")
         self._initialized = True
 
     def publish(self, channel: str, message: dict):
@@ -51,13 +53,19 @@ class RedisClient:
             if self._use_in_memory:
                 callback = self._callback_map.get(channel)
                 if callback:
-                    threading.Thread(target=callback, args=(message,), daemon=True).start()
+                    threading.Thread(target=self._safe_callback, args=(channel, callback, message), daemon=True).start()
                 print(f"[RedisClient:Memory] Published to {channel}: {message}")
                 return
             self.client.publish(channel, json.dumps(message))
             print(f"[RedisClient] Published to {channel}: {message}")
         except Exception as e:
             print(f"[RedisClient] Error publishing to {channel}: {e}")
+
+    def _safe_callback(self, channel, callback, message):
+        try:
+            callback(message)
+        except Exception as e:
+            print(f"[RedisClient:Memory] Callback error on {channel}: {e}")
 
     def subscribe(self, channel: str, callback):
         """订阅指定频道并设置回调函数"""
@@ -94,9 +102,7 @@ class RedisClient:
                     data = json.loads(message['data'])
                     channel = message['channel']
                     if hasattr(self, '_callback_map') and channel in self._callback_map:
-                        import concurrent.futures
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                            executor.submit(self._callback_map[channel], data)
+                        self._executor.submit(self._callback_map[channel], data)
                     else:
                         print(f"[RedisClient] Received on {channel} (no specific callback): {data}")
                 except json.JSONDecodeError:
@@ -133,6 +139,8 @@ class RedisClient:
             self._thread.join(timeout=1)
         if self.pubsub:
             self.pubsub.close()
+        if hasattr(self, "_executor"):
+            self._executor.shutdown(wait=False, cancel_futures=True)
         self.client.close()
         print("[RedisClient] Stopped.")
 

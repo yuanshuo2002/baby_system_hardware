@@ -91,17 +91,24 @@ class VideoRecorder:
 
 
 class FaceRecognitionSystem:
-    def __init__(self, log_callback=None):
+    def __init__(self, log_callback=None, result_callback=None, vision_config=None):
         self.log_callback = log_callback
+        self.result_callback = result_callback
+        vision_config = vision_config or {}
         self.api_response = ""
         self.response_lock = threading.Lock()
         self.api_busy = False
         self._last_recognition_time = 0
         self._recognition_interval = 3.0
+        self._consecutive_api_failures = 0
+        self._api_backoff_until = 0.0
+        self._max_api_backoff = 60.0
+        self._last_api_error_log_time = 0.0
+        self._api_error_log_interval = 20.0
 
-        self.api_url = "http://223.247.96.246:30006/api/vlm/request_vl_url_multi"
-        self.storage_url = "http://223.247.96.246:30006/api/faceunderstand/add"
-        self.upload_url = "http://223.247.96.246:30001/vlm_api/upload"
+        self.api_url = os.getenv("BABY_VISION_ACTION_API_URL", vision_config.get("action_api_url", "http://223.247.96.246:30006/api/vlm/request_vl_url_multi"))
+        self.storage_url = os.getenv("BABY_VISION_STORAGE_URL", vision_config.get("storage_url", "http://223.247.96.246:30006/api/faceunderstand/add"))
+        self.upload_url = os.getenv("BABY_VISION_UPLOAD_URL", vision_config.get("upload_url", "http://223.247.96.246:30001/vlm_api/upload"))
         self.confidence_threshold = 0.9
 
         self.net = self._load_face_detector()
@@ -125,6 +132,48 @@ class FaceRecognitionSystem:
         except UnicodeEncodeError:
             safe_text = text.encode("gbk", errors="replace").decode("gbk")
             print(safe_text)
+
+    def _log_api_error_throttled(self, text):
+        now = time.time()
+        if now - self._last_api_error_log_time >= self._api_error_log_interval:
+            self._last_api_error_log_time = now
+            self.log(text)
+
+    def _record_api_success(self):
+        self._consecutive_api_failures = 0
+        self._api_backoff_until = 0.0
+
+    def _record_api_failure(self, message):
+        self._consecutive_api_failures += 1
+        backoff_seconds = min(self._max_api_backoff, self._recognition_interval * (2 ** self._consecutive_api_failures))
+        self._api_backoff_until = time.time() + backoff_seconds
+        self._log_api_error_throttled(f"{message}，暂停摄像头动作识别请求 {backoff_seconds:.0f}s 后重试")
+
+    def _classify_response_category(self, text):
+        if not text:
+            return None
+        text_lower = str(text).lower()
+        priority_order = ["危险动作", "哭闹", "站立", "坐起", "翻身", "刚睡醒", "侧睡趴睡", "高兴玩耍", "熟睡"]
+        for category in priority_order:
+            for keyword in VisionAPIClient.CATEGORY_KEYWORDS.get(category, []):
+                if keyword in text_lower:
+                    return category
+        return None
+
+    def _emit_analysis_result(self, response_text, face_down_url=""):
+        category = self._classify_response_category(response_text)
+        if not category or not self.result_callback:
+            return
+        event = {
+            "category": category,
+            "description": response_text,
+            "image_url": face_down_url,
+            "detected_at": time.time(),
+        }
+        try:
+            self.result_callback(event)
+        except Exception as e:
+            self.log(f"摄像头识别结果回调失败: {e}")
 
     def _play_alarm(self):
         """播放未知人员报警音（50秒内不重复）"""
@@ -261,6 +310,7 @@ class FaceRecognitionSystem:
             # 如果有视频URL，则添加
             if video_url:
                 data["video_url"] = video_url
+                data["videofile"] = video_url
             
             response = requests.post(self.storage_url, headers=headers, json=data, timeout=30)
             
@@ -314,22 +364,41 @@ class FaceRecognitionSystem:
                     return True
         return False
 
+    def _post_frame_for_analysis(self, img_bytes):
+        """调用动作识别接口。兼容常见 multipart 字段名，避免后端字段调整后直接失效。"""
+        file_payload = ("face.jpg", img_bytes, "image/jpeg")
+        response = requests.post(
+            self.api_url,
+            files={"image": file_payload},
+            timeout=30
+        )
+        if response.status_code in (400, 415, 422):
+            response = requests.post(
+                self.api_url,
+                files={"file": file_payload},
+                timeout=30
+            )
+        return response
+
     def _api_thread_task(self, frame):
         encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 75]
-        _, img_encoded = cv2.imencode(".jpg", frame, encode_param)
+        ok, img_encoded = cv2.imencode(".jpg", frame, encode_param)
+        if not ok:
+            with self.response_lock:
+                self.api_response = "API请求失败: 摄像头画面编码失败"
+            self.api_busy = False
+            return
+
         face_down_url = ""
         should_save_video = False
         response_text = ""
 
         try:
-            response = requests.post(
-                self.api_url,
-                files={"image": ("face.jpg", img_encoded.tobytes(), "image/jpeg")},
-                timeout=100
-            )
+            response = self._post_frame_for_analysis(img_encoded.tobytes())
 
             if response.status_code == 200:
                 try:
+                    self._record_api_success()
                     response_data = response.json()
                     response_text = str(response_data.get("message", ""))
                     face_down_url = response_data.get("face_down_url", "")
@@ -343,13 +412,17 @@ class FaceRecognitionSystem:
                     with self.response_lock:
                         self.api_response = response.text
             else:
+                self._record_api_failure(f"摄像头动作识别API错误: HTTP {response.status_code}")
                 with self.response_lock:
                     self.api_response = f"API错误: {response.status_code}"
         except Exception as e:
+            self._record_api_failure(f"摄像头动作识别API请求失败: {e}")
             with self.response_lock:
                 self.api_response = f"API请求失败: {e}"
         finally:
             self.api_busy = False
+
+        self._emit_analysis_result(response_text, face_down_url)
 
         # 报警、视频上传和业务保存都是耗时操作，不能放在 response_lock 里，
         # 否则摄像头线程每帧读取识别文本时会被网络请求或音频加载卡住。
@@ -377,6 +450,8 @@ class FaceRecognitionSystem:
         if self.api_busy:
             return
         now = time.time()
+        if now < self._api_backoff_until:
+            return
         if now - self._last_recognition_time < self._recognition_interval:
             return
         self._last_recognition_time = now
@@ -423,23 +498,52 @@ class FaceRecognitionSystem:
 
 
 class VideoAgent:
-    def __init__(self, redis_client, log_callback):
+    def __init__(self, redis_client, log_callback, vision_config=None):
         self.redis_client = redis_client
         self.log_callback = log_callback
-        self.face_system = FaceRecognitionSystem(log_callback=self.log_msg)
-        self.face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        self.face_system = FaceRecognitionSystem(
+            log_callback=self.log_msg,
+            result_callback=self._handle_face_analysis_result,
+            vision_config=vision_config,
+        )
+        self.face_cascade = None if self.face_system.net is not None else self._load_face_cascade()
         self.log("VideoAgent initialized with FaceRecognitionSystem.")
         self._last_crying_event_timestamp = 0
         self._deduplication_interval = 1.0
 
     def log(self, message):
-        if self.log_callback:
-            self.log_callback(f"[VideoAgent] {message}")
-        else:
-            print(f"[VideoAgent] {message}")
+        text = f"[VideoAgent] {message}"
+        try:
+            if self.log_callback:
+                self.log_callback(text)
+            else:
+                print(text)
+        except UnicodeEncodeError:
+            safe_text = text.encode("gbk", errors="replace").decode("gbk")
+            print(safe_text)
 
     def log_msg(self, message):
         self.log(message)
+
+    def _handle_face_analysis_result(self, event_data):
+        """摄像头动作识别结果直接进入 LangGraph，保留原来的后端保存/轮询链路。"""
+        event = {
+            "category": event_data.get("category", ""),
+            "description": event_data.get("description", ""),
+            "timestamp": event_data.get("detected_at", time.time()),
+            "source": "camera_action_api",
+            "image_url": event_data.get("image_url", ""),
+        }
+        self.redis_client.publish(LANGGRAPH_INPUT_CHANNEL, event)
+        self.log(f"Published camera action event to LangGraph: {event}")
+
+    def _load_face_cascade(self):
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        cascade = cv2.CascadeClassifier(cascade_path)
+        if cascade.empty():
+            self.log(f"⚠️ Haar人脸检测模型加载失败: {cascade_path}")
+            return None
+        return cascade
 
     def handle_anomaly_event(self, event_data):
         current_timestamp = time.time()
@@ -483,8 +587,11 @@ class VideoAgent:
         faces = self.face_system.detect_faces(frame)
 
         if faces is None:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            faces = self.face_cascade.detectMultiScale(gray, 1.1, 4)
+            if self.face_cascade is None:
+                faces = []
+            else:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                faces = self.face_cascade.detectMultiScale(gray, 1.1, 4)
 
         if faces is not None and len(faces) > 0:
             self.face_system.trigger_recognition(frame)
