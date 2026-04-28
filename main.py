@@ -278,35 +278,37 @@ class BabyAgentSystem:
             return self._tell_reviewed_story(command)
         if action == "stop":
             self.voice_agent.stop_scene_audio()
+            self.voice_agent.release_scene_audio_priority()
             music_system.player.stop()
             return "已停止播放音乐"
         if action == "pause":
-            self.voice_agent.pause_scene_audio()
+            self.voice_agent.suspend_scene_audio_for_active()
             music_system.pause()
             return "已暂停音乐"
         if action == "resume":
-            self.voice_agent.resume_scene_audio()
+            self.voice_agent.suspend_scene_audio_for_active()
             music_system.resume()
             return "继续播放音乐"
         if action == "next":
-            self.voice_agent.stop_scene_audio()
+            self.voice_agent.suspend_scene_audio_for_active()
             return "已切换下一首" if music_system.next_track() else "没有找到可播放的下一首音乐"
         if action == "previous":
-            self.voice_agent.stop_scene_audio()
+            self.voice_agent.suspend_scene_audio_for_active()
             return "已切换上一首" if music_system.previous_track() else "没有找到可播放的上一首音乐"
         if action == "open_cloud":
             return "已打开云端音乐页面" if music_system.open_cloud_scene(scene, index) else "没有找到可打开的云端音乐页面"
         if action == "play_cloud":
-            self.voice_agent.stop_scene_audio()
+            self.voice_agent.suspend_scene_audio_for_active()
             return f"正在播放云端{scene_label(scene)}" if music_system.play_cloud_scene(scene, index) else "云端音乐暂时不可播放"
         if action == "download_cloud":
             return f"已下载云端{scene_label(scene)}" if music_system.download_cloud_scene(scene, index) else "云端音乐下载失败"
         if action == "upload_cloud":
             return "已上传当前本地音乐" if music_system.upload_current_music() else "当前没有可上传的本地音乐"
         if action == "play_scene":
-            self.voice_agent.stop_scene_audio()
+            self.voice_agent.suspend_scene_audio_for_active()
             if music_system.play_scene(scene, index):
                 return f"正在播放{scene_label(music_system.current_scene)}"
+            self.voice_agent.release_scene_audio_priority()
             return "没有找到可播放的本地音乐，请先导入音乐文件"
 
         return None

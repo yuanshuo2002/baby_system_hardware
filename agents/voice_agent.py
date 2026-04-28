@@ -1503,6 +1503,9 @@ class VoiceAgent:
         self.state_audio_generation = 0
         self.scene_audio_cache_dir = Path(__file__).resolve().parents[1] / "cache" / "scene_audio"
         self.scene_audio_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.scene_audio_suspended_by_active = False
+        self.latest_passive_scene_audio = None
+        self.latest_passive_scene_state_id = None
         self.current_scene_audio_path = None
         self.current_scene_audio_state_id = None
         self.current_scene_audio_config = None
@@ -1691,6 +1694,20 @@ class VoiceAgent:
             self.state_audio_generation += 1
             self._stop_scene_audio(clear_state=True)
 
+    def suspend_scene_audio_for_active(self):
+        """主动音乐优先级更高：挂起被动情景音，避免抢播放器。"""
+        with self.scene_audio_lock:
+            self.scene_audio_suspended_by_active = True
+            self.state_audio_generation += 1
+            self._stop_scene_audio(clear_state=True)
+            self.log("被动情景音已挂起，当前由主动音乐优先播放")
+
+    def release_scene_audio_priority(self):
+        with self.scene_audio_lock:
+            self.scene_audio_suspended_by_active = False
+            self.state_audio_generation += 1
+            self.log("主动音乐优先级已释放，后续状态可再次触发被动情景音")
+
     def pause_scene_audio(self):
         with self.scene_audio_lock:
             if self.current_scene_audio_config:
@@ -1745,6 +1762,12 @@ class VoiceAgent:
             generation = self.state_audio_generation
 
             if not isinstance(scene_audio, dict):
+                return generation, None
+
+            self.latest_passive_scene_audio = dict(scene_audio)
+            self.latest_passive_scene_state_id = state_id
+
+            if self.scene_audio_suspended_by_active:
                 return generation, None
 
             audio_type = scene_audio.get("type", "none")
