@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+**/__pycache__/
+cache/
+*.pyc
+face_video_*.mp4
+output_test.wav

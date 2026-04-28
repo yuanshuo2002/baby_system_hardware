@@ -1,0 +1,23 @@
+{
+  "primary": "小宝助手",
+  "aliases": [
+    "小宝助手",
+    "小度小度",
+    "宝宝助手",
+    "智能保姆"
+  ],
+  "porcupine": {
+    "access_key_env": "PICOVOICE_ACCESS_KEY",
+    "model_path": "",
+    "keyword_paths": [
+      "keywords/xiaobao_zh_raspberry-pi.ppn"
+    ],
+    "builtin_keywords": [],
+    "sensitivity": 0.65
+  },
+  "notes": [
+    "中文自定义唤醒词需要在 Picovoice Console 生成 .ppn 文件。",
+    "把生成的 .ppn 放到 keywords/ 目录，并在 keyword_paths 中填写相对路径。",
+    "aliases 用于日志、提示和后续 ASR 兜底识别；Porcupine 实际唤醒依赖 keyword_paths 或 builtin_keywords。"
+  ]
+}

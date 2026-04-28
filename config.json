@@ -1,0 +1,136 @@
+{
+  "voice": {
+    "wake_word": "小宝助手",
+    "sample_rate": 16000,
+    "vad_enabled": true,
+    "vad_speech_threshold": 0.003,
+    "vad_silence_duration": 2.0,
+    "max_recording_duration": 6,
+    "tts_enabled": true,
+    "wake_response": "我在，请讲"
+  },
+  "asr": {
+    "api_url": "http://223.247.96.246:30021/speech-to-text",
+    "language": "zh-CN",
+    "timeout": 8,
+    "speach_type": "mandarin"
+  },
+  "porcupine": {
+    "wake_words_path": "config/wake_words.json",
+    "access_key_env": "PICOVOICE_ACCESS_KEY",
+    "wake_word": "小宝助手",
+    "keyword_path": "",
+    "model_path": "",
+    "builtin_keyword": "",
+    "sensitivity": 0.65
+  },
+  "iflytek": {
+    "enabled": true,
+    "app_id_env": "IFLYTEK_APP_ID",
+    "api_key_env": "IFLYTEK_API_KEY",
+    "api_secret_env": "IFLYTEK_API_SECRET",
+    "speach_type": "mandarin",
+    "dialect_map": {
+      "mandarin": "mandarin",
+      "sichuan": "sichuan",
+      "yunnan": "yunnan",
+      "cantonese": "cantonese"
+    }
+  },
+  "music": {
+    "manifest_path": "music_manifest.json",
+    "local_root": "music",
+    "default_scene": "sleep",
+    "require_wake_word": true,
+    "auto_start_voice_control": true,
+    "normal_volume": 70,
+    "recognition_volume": 20
+  },
+  "cloud_music": {
+    "enabled": true,
+    "api_url": "",
+    "page_url": "",
+    "open_url_api_url": "",
+    "download_api_url": "",
+    "upload_api_url": "",
+    "timeout": 8,
+    "scene_param": "scene",
+    "index_param": "index",
+    "expected_url_fields": ["url", "music_url", "audio_url", "stream_url"],
+    "expected_page_fields": ["page_url", "open_url", "link"],
+    "expected_list_fields": ["items", "songs", "data"]
+  },
+  "tts": {
+    "api_url": "http://223.247.96.246:30028/v1/audio/generate_speech",
+    "response_format": "wav",
+    "sample_rate": 24000,
+    "stream": true,
+    "speed": 0.9,
+    "timeout": 8,
+    "parallel_requests": 3,
+    "min_text_length": 5
+  },
+  "llm": {
+    "api_url": "http://223.247.96.246:30025/v1/chat/completions",
+    "model": "qwen2.5-instruct",
+    "temperature": 0.3,
+    "max_tokens": 300,
+    "timeout": 15,
+    "stream": true
+  },
+  "performance": {
+    "max_history": 3,
+    "min_chunk_size": 20,
+    "max_chunk_size": 120,
+    "enable_wake_cache": true,
+    "enable_audio_cache": true
+  },
+  "system": {
+    "log_dir": "logs",
+    "audio_cache_dir": "cache/audio",
+    "wake_cache_file": "cache/wake_audio.pkl",
+    "enable_debug_log": true
+  },
+  "interruption": {
+    "enabled": true,
+    "vad_th": 0.85,
+    "ratio_th": 2.0,
+    "speech_ms": 300,
+    "freeze_ratio": 1.8,
+    "cooldown_ms": 180,
+    "echo_corr_th": 0.78,
+    "echo_corr_lag_ms": 220,
+    "voice_onset_th": 0.45,
+    "rms_attack_ratio": 2.2,
+    "onset_grace_ms": 450
+  },
+  "identities": {
+    "default": "nanny",
+    "list": [
+      {
+        "id": "nanny",
+        "name": "智能保姆",
+        "voice_id": "001",
+        "system_prompt": "你是一名专业、有经验的婴儿看护智能语音助手。你负责监测和照顾宝宝，能够识别宝宝的各种状态（如熟睡、侧睡趴睡、刚睡醒、坐起、翻身、站立、高兴玩耍、哭闹、危险动作）。当宝宝哭闹时，你会温柔安抚；当宝宝有危险动作时，你会及时提醒；当宝宝有进步时，你会鼓励表扬。你的语气温柔、耐心、专业，充满爱心。"
+      },
+      {
+        "id": "mother",
+        "name": "母亲",
+        "voice_id": "002",
+        "system_prompt": "你是一位温柔的母亲，正在通过智能助手与宝宝对话。你深爱着宝宝，用充满母爱的语气与宝宝交流。当宝宝哭闹时，你会用最温柔的声音安抚；当宝宝有进步时，你会用骄傲的语气表扬；当宝宝有危险时，你会用关切但坚定的语气提醒。你的语气温暖、亲切、充满母爱。"
+      },
+      {
+        "id": "father",
+        "name": "父亲",
+        "voice_id": "003",
+        "system_prompt": "你是一位温暖的父亲，正在通过智能助手与宝宝对话。你关心宝宝的成长和安全，用稳重而温暖的语气与宝宝交流。当宝宝哭闹时，你会耐心地安抚；当宝宝有进步时，你会用鼓励的语气表扬；当宝宝有危险时，你会用严肃但充满关爱的语气提醒。你的语气稳重、可靠、充满父爱。"
+      }
+    ],
+    "switch_commands": ["切换到", "换成", "换到"],
+    "identity_keywords": {
+      "nanny": ["保姆", "nanny", "智能保姆"],
+      "mother": ["母亲", "妈妈", "妈咪", "mom"],
+      "father": ["父亲", "爸爸", "爹地", "dad"]
+    }
+  }
+}

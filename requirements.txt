@@ -1,0 +1,34 @@
+# 核心依赖
+customtkinter>=5.2.0
+redis>=5.0.0
+numpy>=1.24.0
+opencv-python>=4.8.0
+Pillow>=10.0.0
+requests>=2.31.0
+
+# 音频处理
+sounddevice>=0.4.6
+soundfile>=0.12.1
+pvrecorder>=1.2.0
+python-vlc>=3.0.0
+pvporcupine>=3.0.0
+torch>=2.0.0
+pygame>=2.5.0
+
+# 语音处理
+silero-vad>=5.1
+onnxruntime>=1.17.0
+
+# 异步处理
+asyncio
+aiohttp>=3.8.0
+
+# 图处理
+langchain>=1.0.0
+langgraph>=0.0.20
+
+# 其他
+python-dateutil>=2.9.0
+openai>=1.0.0
+xfyunsdkspeech>=0.0.4
+pathlib

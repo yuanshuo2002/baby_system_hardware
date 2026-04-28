@@ -1,0 +1,26 @@
+{
+  "scenes": {
+    "sleep": {
+      "local": [
+        "music/sleep/mondamusic-lullaby-baby-sleep-music-512844.mp3"
+      ],
+      "online": [
+        "http://url/white_noise"
+      ]
+    },
+    "play": {
+      "local": [],
+      "online": [
+        "http://url/upbeat_music"
+      ]
+    },
+    "learn": {
+      "local": [
+        "music/learn/Grizzy,Freekill - G0d's Pl4n (Short Edit).mp3"
+      ],
+      "online": [
+        "http://url/learning_music"
+      ]
+    }
+  }
+}

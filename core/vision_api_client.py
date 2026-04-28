@@ -1,0 +1,204 @@
+import requests
+import threading
+import time
+from typing import Optional, Callable, List, Dict, Any
+from datetime import datetime
+
+
+class VisionAPIClient:
+    """视觉API客户端，用于轮询获取视觉分析结果并检测不同状态"""
+    
+    # 状态分类及关键词
+    CATEGORY_KEYWORDS = {
+        "熟睡": ["熟睡", "深睡", "睡得香", "安静睡觉", "睡得很沉"],
+        "侧睡趴睡": ["侧睡", "趴睡", "侧卧", "俯卧", "侧身睡", "趴着睡"],
+        "刚睡醒": ["刚睡醒", "醒来", "睡醒", "揉眼睛", "打哈欠", "伸懒腰"],
+        "坐起": ["坐起", "坐着", "坐起来", "坐立", "端坐"],
+        "翻身": ["翻身", "翻转", "滚动", "翻来覆去"],
+        "站立": ["站立", "站着", "站起来", "直立", "站起", "爬高", "攀爬", "边缘"],
+        "高兴玩耍": ["高兴", "开心", "玩耍", "笑", "微笑", "大笑", "玩乐", "游戏"],
+        "哭闹": ["哭闹", "哭", "大哭", "哭喊", "流泪", "哭泣", "难受", "痛苦", "不舒服", "难过", "疼痛", "受伤"],
+        "危险动作": ["危险", "摔倒", "跌落", "坠落", "碰撞", "撞", "磕", "碰", "跌倒", "翻倒", "窒息", "卡住", "被困", "挣扎", "独自", "无人看管", "离开", "消失"]
+    }
+    
+    def __init__(self, api_url: str = "http://223.247.96.246:30006/api/faceunderstand/list",
+                 log_callback: Optional[Callable] = None,
+                 ui_update_callback: Optional[Callable[[List[Dict[str, Any]]], None]] = None):
+        self.api_url = api_url
+        self.log_callback = log_callback
+        self.ui_update_callback = ui_update_callback
+        
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._last_check_time: Optional[str] = None
+        self._processed_ids: set = set()
+        
+        self._danger_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._check_interval = 5  # 默认每5秒检查一次
+
+        # 存储最新的视觉数据用于UI展示
+        self._latest_vision_data: List[Dict[str, Any]] = []
+        self._data_lock = threading.Lock()
+        
+    def log(self, message: str):
+        """记录日志"""
+        if self.log_callback:
+            self.log_callback(f"[VisionAPI] {message}")
+        else:
+            print(f"[VisionAPI] {message}")
+
+    def set_danger_callback(self, callback: Callable[[Dict[str, Any]], None]):
+        """设置危险检测回调函数"""
+        self._danger_callback = callback
+        
+    def set_check_interval(self, interval_seconds: int):
+        """设置检查间隔（秒）"""
+        self._check_interval = max(1, interval_seconds)
+        
+    def _fetch_vision_data(self) -> Optional[List[Dict[str, Any]]]:
+        """从视觉API获取数据"""
+        try:
+            response = requests.get(self.api_url, timeout=10)
+            if response.status_code == 200:
+                data = response.json()
+                if data.get("success") and data.get("code") == 0:
+                    vision_list = data.get("data", {}).get("list", [])
+                    self.log(f"获取到视觉数据 {len(vision_list)} 条")
+                    return vision_list
+                else:
+                    self.log(f"API返回错误: {data}")
+            else:
+                self.log(f"HTTP错误: {response.status_code}")
+        except requests.exceptions.Timeout:
+            self.log("请求超时")
+        except requests.exceptions.RequestException as e:
+            self.log(f"请求异常: {e}")
+        except Exception as e:
+            self.log(f"获取数据失败: {e}")
+        return None
+    
+    def _classify_category(self, imgcontent: str) -> Optional[str]:
+        """根据描述内容分类，返回对应的类别"""
+        if not imgcontent:
+            return None
+        
+        imgcontent_lower = imgcontent.lower()
+        
+        # 按优先级检查类别（危险动作优先级最高）
+        priority_order = ["危险动作", "哭闹", "站立", "坐起", "翻身", "刚睡醒", "侧睡趴睡", "高兴玩耍", "熟睡"]
+        
+        for category in priority_order:
+            keywords = self.CATEGORY_KEYWORDS.get(category, [])
+            for keyword in keywords:
+                if keyword in imgcontent_lower:
+                    return category
+        return None
+    
+    def _process_vision_item(self, item: Dict[str, Any]):
+        """处理单个视觉数据项"""
+        item_id = item.get("id")
+        imgcontent = item.get("imgcontent", "")
+        timestamp = item.get("timestamp", "")
+        imgurl = item.get("imgurl", "")
+        videofile = item.get("videofile", "")
+        
+        # 检查是否已经处理过
+        if item_id in self._processed_ids:
+            return
+        
+        # 添加到已处理集合（限制集合大小，防止内存无限增长）
+        self._processed_ids.add(item_id)
+        if len(self._processed_ids) > 1000:
+            # 保留最近的500个ID
+            self._processed_ids = set(list(self._processed_ids)[-500:])
+        
+        # 分类检测
+        category = self._classify_category(imgcontent)
+
+        if category:
+            info = {
+                "id": item_id,
+                "category": category,
+                "description": imgcontent,
+                "timestamp": timestamp,
+                "image_url": imgurl,
+                "video_url": videofile,
+                "detected_at": time.time()
+            }
+            self.log(f"📋 检测到类别 [{category}]: {imgcontent}")
+            
+            if self._danger_callback:
+                try:
+                    self._danger_callback(info)
+                except Exception as e:
+                    self.log(f"回调执行失败: {e}")
+    
+    def _update_ui(self, vision_list: List[Dict[str, Any]]):
+        """更新UI"""
+        with self._data_lock:
+            self._latest_vision_data = vision_list[:20]  # 保留最新的20条
+        
+        if self.ui_update_callback:
+            try:
+                self.ui_update_callback(self._latest_vision_data)
+            except Exception as e:
+                self.log(f"UI更新失败: {e}")
+    
+    def get_latest_data(self) -> List[Dict[str, Any]]:
+        """获取最新的视觉数据"""
+        with self._data_lock:
+            return self._latest_vision_data.copy()
+    
+    def _check_loop(self):
+        """主检查循环"""
+        self.log("视觉API监控线程已启动")
+        
+        while self._running:
+            try:
+                vision_list = self._fetch_vision_data()
+                if vision_list is not None:
+                    # 更新UI
+                    self._update_ui(vision_list)
+                    # 按时间顺序处理（先处理旧的）
+                    for item in reversed(vision_list):
+                        self._process_vision_item(item)
+            except Exception as e:
+                self.log(f"检查循环异常: {e}")
+            
+            # 等待下一次检查
+            time.sleep(self._check_interval)
+        
+        self.log("视觉API监控线程已停止")
+    
+    def start(self):
+        """启动视觉API监控"""
+        if self._running:
+            self.log("视觉API监控已在运行")
+            return
+        
+        self._running = True
+        self._thread = threading.Thread(target=self._check_loop, daemon=True, name="VisionAPIChecker")
+        self._thread.start()
+        self.log(f"视觉API监控已启动，检查间隔: {self._check_interval}秒")
+    
+    def stop(self):
+        """停止视觉API监控"""
+        if not self._running:
+            return
+        
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=2)
+        self.log("视觉API监控已停止")
+    
+    def is_running(self) -> bool:
+        """检查是否正在运行"""
+        return self._running
+    
+    def get_stats(self) -> Dict[str, Any]:
+        """获取统计信息"""
+        return {
+            "running": self._running,
+            "processed_count": len(self._processed_ids),
+            "check_interval": self._check_interval
+        }

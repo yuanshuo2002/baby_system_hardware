@@ -1,0 +1,1561 @@
+import threading
+import time
+import os
+os.environ.setdefault("ORT_LOG_SEVERITY_LEVEL", "3")
+import asyncio
+import inspect
+import sounddevice as sd
+import soundfile as sf
+import io
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+import hashlib
+import re
+import json
+from importlib import resources
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import aiohttp
+import requests
+from pvrecorder import PvRecorder
+import torch
+from silero_vad import load_silero_vad
+from silero_vad.utils_vad import OnnxWrapper
+
+from config.settings import SOOTHING_AUDIO_DIR, PARENT_VOICE_FILE
+from config.settings import SOOTHING_COMMANDS_CHANNEL
+
+
+class VadModelAdapter:
+    def __init__(self, model):
+        self.model = model
+
+    def eval(self):
+        if hasattr(self.model, "eval"):
+            self.model.eval()
+        return self
+
+    def __call__(self, audio, sample_rate):
+        return self.model(audio, sample_rate)
+
+
+def load_compatible_vad_model():
+    try:
+        return VadModelAdapter(load_silero_vad())
+    except Exception as jit_error:
+        data_dir = resources.files("silero_vad.data")
+        onnx_candidates = [
+            data_dir.joinpath("silero_vad_op18_ifless.onnx"),
+            data_dir.joinpath("silero_vad.onnx"),
+            data_dir.joinpath("silero_vad_16k_op15.onnx"),
+        ]
+        for model_path in onnx_candidates:
+            if model_path.exists():
+                return VadModelAdapter(OnnxWrapper(str(model_path), force_onnx_cpu=True))
+        raise RuntimeError(f"无法加载 Silero VAD 模型，JIT失败: {jit_error}")
+
+
+class PlaybackReferenceBuffer:
+    def __init__(self, sample_rate=16000, max_seconds=10):
+        self.sample_rate = sample_rate
+        self._buf_size = int(sample_rate * max_seconds)
+        self._buf = np.zeros(self._buf_size, dtype=np.float32)
+        self._w = 0
+        self._lock = threading.Lock()
+
+    def write(self, x: np.ndarray):
+        if x is None or x.size == 0:
+            return
+        try:
+            x = np.asarray(x, dtype=np.float32).flatten()
+            if x.size == 0:
+                return
+            with self._lock:
+                n = x.size
+                w = self._w
+                end = w + n
+                if end <= self._buf_size:
+                    self._buf[w:end] = x[:end - w]
+                else:
+                    first = self._buf_size - w
+                    self._buf[w:] = x[:first]
+                    self._buf[:end % self._buf_size] = x[first:]
+                self._w = end % self._buf_size
+        except Exception:
+            pass
+
+    def read_lagged(self, n_samples: int, lag_samples: int) -> np.ndarray:
+        try:
+            n_samples = int(max(1, min(n_samples, self._buf_size)))
+            lag_samples = int(max(0, min(lag_samples, self._buf_size - 1)))
+            with self._lock:
+                w = self._w
+                end = (w - lag_samples) % self._buf_size
+                start = (end - n_samples) % self._buf_size
+                if start < end:
+                    return self._buf[start:end].copy()
+                else:
+                    return np.concatenate([self._buf[start:], self._buf[:end]]).copy()
+        except Exception:
+            return np.zeros(n_samples, dtype=np.float32)
+
+
+def resample_linear(x: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32).flatten()
+    if x.size == 0 or src_sr == dst_sr:
+        return x
+    ratio = dst_sr / float(src_sr)
+    n_out = int(round(x.size * ratio))
+    if n_out <= 1:
+        return np.zeros((0,), dtype=np.float32)
+    xp = np.linspace(0.0, 1.0, num=x.size, endpoint=True)
+    fp = x
+    xq = np.linspace(0.0, 1.0, num=n_out, endpoint=True)
+    y = np.interp(xq, xp, fp).astype(np.float32)
+    return y
+
+
+def normalized_cross_correlation(a: np.ndarray, b: np.ndarray) -> float:
+    a = np.asarray(a, dtype=np.float32).flatten()
+    b = np.asarray(b, dtype=np.float32).flatten()
+    n = min(a.size, b.size)
+    if n <= 16:
+        return 0.0
+    a = a[-n:]
+    b = b[-n:]
+    a = a - float(np.mean(a))
+    b = b - float(np.mean(b))
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b) + 1e-8)
+    if denom <= 1e-8:
+        return 0.0
+    return float(np.dot(a, b) / denom)
+
+
+class MicMonitor:
+    def __init__(self, device_index: int, assistant, frame_length=512, max_seconds=20):
+        self.device_index = device_index
+        self.frame_length = frame_length
+        self.assistant = assistant
+
+        self.sample_rate = 16000
+        self._running = False
+        self._thread = None
+        self._recorder = None
+
+        self._buf_lock = threading.Lock()
+        self._buf = np.zeros(int(self.sample_rate * max_seconds), dtype=np.float32)
+        self._buf_w = 0
+        self._buf_size = self._buf.shape[0]
+
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+
+        self._recorder = PvRecorder(device_index=self.device_index, frame_length=self.frame_length)
+        self._recorder.start()
+
+        def run():
+            try:
+                while self._running:
+                    frame = self._recorder.read()
+                    audio_i16 = np.asarray(frame, dtype=np.int16)
+                    audio_f32 = audio_i16.astype(np.float32) / 32768.0
+
+                    self.assistant._latest_mic_frame = audio_f32
+                    self.assistant._silero_vad_process(audio_f32)
+                    self._write_ring(audio_f32)
+            except Exception as e:
+                self.assistant.log(f"MicMonitor 错误: {e}")
+            finally:
+                try:
+                    if self._recorder:
+                        self._recorder.stop()
+                        self._recorder.delete()
+                except Exception:
+                    pass
+                self._recorder = None
+
+        self._thread = threading.Thread(target=run, daemon=True, name="MicMonitor")
+        self._thread.start()
+
+    def stop(self):
+        self._running = False
+        if self._recorder:
+            try:
+                self._recorder.stop()
+            except Exception:
+                pass
+            try:
+                self._recorder.delete()
+            except Exception:
+                pass
+            self._recorder = None
+
+    def _write_ring(self, x: np.ndarray):
+        x = np.asarray(x, dtype=np.float32).flatten()
+        n = x.shape[0]
+        with self._buf_lock:
+            w = self._buf_w
+            end = w + n
+            if end <= self._buf_size:
+                self._buf[w:end] = x
+            else:
+                first = self._buf_size - w
+                self._buf[w:] = x[:first]
+                self._buf[:end % self._buf_size] = x[first:]
+            self._buf_w = end % self._buf_size
+
+    def read_last_seconds(self, seconds: float) -> np.ndarray:
+        n = int(self.sample_rate * seconds)
+        n = max(1, min(n, self._buf_size))
+        with self._buf_lock:
+            w = self._buf_w
+            start = (w - n) % self._buf_size
+            if start < w:
+                return self._buf[start:w].copy()
+            else:
+                return np.concatenate([self._buf[start:], self._buf[:w]]).copy()
+
+
+class IntegratedVoiceAssistant:
+    def __init__(self, config_path="config.json", log_callback=None, status_callback=None, command_callback=None):
+        self.vad_model = load_compatible_vad_model()
+        self.vad_model.eval()
+
+        self.log_callback = log_callback
+        self.status_callback = status_callback
+        self.command_callback = command_callback
+        self.running_flag = False
+
+        self.config_path = config_path
+        self.config = self._load_config(config_path)
+
+        self.voice_config = self.config["voice"]
+        self.llm_config = self.config["llm"]
+        self.asr_config = self.config["asr"]
+        self.tts_config = self.config["tts"]
+        self.wake_words = self._load_wake_words()
+
+        self.asr_api_url = self.asr_config["api_url"]
+        self.tts_api_url = self.tts_config["api_url"]
+        self.target_voice = self.tts_config["voice"]
+
+        intr = self.config.get("interruption", {})
+        self.interruption_enabled = intr.get("enabled", True)
+
+        self.vad_th = float(intr.get("vad_th", 0.85))
+        self.ratio_th = float(intr.get("ratio_th", 2.0))
+        self.vad_required_ms = int(intr.get("speech_ms", 300))
+        self.freeze_ratio = float(intr.get("freeze_ratio", 1.8))
+
+        self.cooldown_ms = int(intr.get("cooldown_ms", 180))
+        self.echo_corr_th = float(intr.get("echo_corr_th", 0.78))
+        self.echo_corr_lag_ms = int(intr.get("echo_corr_lag_ms", 220))
+        self.voice_onset_th = float(intr.get("voice_onset_th", 0.45))
+        self.rms_attack_ratio = float(intr.get("rms_attack_ratio", 2.2))
+        self.onset_grace_ms = int(intr.get("onset_grace_ms", 450))
+
+        self.sample_rate = 16000
+        self.tts_ref_sr = int(self.tts_config.get("sample_rate", 24000))
+
+        self.vad_interrupt_detected = False
+        self._vad_speech_ms = 0
+        self._cooldown_until = 0.0
+        self._onset_grace_until = 0.0
+
+        self.playback_rms_baseline = None
+
+        self.conversation_history = []
+        self.is_speaking = False
+        self.stop_speaking = False
+        self.in_conversation = False
+        self.interruption_prompt = self.config.get("interruption", {}).get("prompt", "我在听，您说")
+        self._playing_interrupt_prompt = False
+        self.interruption_state = {"detected": False}
+
+        self.tts_disk_cache_whitelist = {"我在，请讲", "我在听，您说"}
+        self._latest_mic_frame = None
+        self._prev_mic_rms = 1e-6
+
+        self._play_ref = PlaybackReferenceBuffer(sample_rate=16000, max_seconds=10)
+        self._play_lock = threading.Lock()
+        self._play_task = None
+
+        device_index = int(self.voice_config.get("pv_device_index", -1))
+        frame_length = int(self.voice_config.get("pv_frame_length", 512))
+        self.mic = MicMonitor(device_index=device_index, assistant=self, frame_length=frame_length, max_seconds=25)
+        self.mic.start()
+
+        self._init_cache()
+        self.io_executor = ThreadPoolExecutor(max_workers=8)
+        self.loop = None
+
+        self.vad_speech_threshold = self.voice_config.get("vad_speech_threshold", 0.003)
+        self.vad_silence_duration = self.voice_config.get("vad_silence_duration", 1.5)
+
+        self._stream_text_queue = None
+        self._stream_speaker_task = None
+
+        self._init_identities()
+        self.log("✅ 语音系统初始化完成 (PvRecorder + EchoGate)")
+
+    def log(self, text):
+        # 过滤掉DEBUG级别的日志，减少日志打印重复
+        if "[DEBUG]" in text:
+            return
+        if self.log_callback:
+            self.log_callback(text)
+        else:
+            print(f"[VoiceAssistant] {text}")
+
+    def update_status(self, status_text, color="#10b981"):
+        if self.status_callback:
+            self.status_callback(status_text, color)
+
+    def _init_identities(self):
+        identities_config = self.config.get("identities", {})
+        self.log(f"[DEBUG] identities_config keys: {list(identities_config.keys())}")
+        
+        self.identities = {}
+        self.identity_list = identities_config.get("list", [])
+        self.identity_keywords = identities_config.get("identity_keywords", {})
+        self.switch_commands = identities_config.get("switch_commands", ["切换到", "换成", "换到"])
+        default_identity = identities_config.get("default", "nanny")
+        
+        self.log(f"[DEBUG] identity_list length: {len(self.identity_list)}")
+        
+        if self.identity_list:
+            self.log(f"[DEBUG] first identity id: {self.identity_list[0].get('id')}")
+            self.log(f"[DEBUG] first identity prompt length: {len(self.identity_list[0].get('system_prompt', ''))}")
+
+        for identity in self.identity_list:
+            self.identities[identity["id"]] = {
+                "name": identity["name"],
+                "voice_id": identity.get("voice_id", "001"),
+                "system_prompt": identity.get("system_prompt", "")
+            }
+
+        self.log(f"[DEBUG] loaded identities: {list(self.identities.keys())}")
+        for id, data in self.identities.items():
+            self.log(f"[DEBUG] identity {id} prompt length: {len(data.get('system_prompt', ''))}")
+        
+        self.current_identity_id = default_identity
+        self._update_identity()
+
+        self.log(f"✅ 身份系统初始化完成，当前身份: {self.current_identity_name}")
+
+    def _update_identity(self):
+        identity = self.identities.get(self.current_identity_id, {})
+        self.current_identity_name = identity.get("name", "未知")
+        self.current_voice_id = identity.get("voice_id", "001")
+        self.current_system_prompt = identity.get("system_prompt", "")
+
+        self.target_voice = self.current_voice_id
+        self.log(f"[IDENTITY] 切换到身份: {self.current_identity_name}")
+        self.log(f"[IDENTITY] 音色: {self.current_voice_id}")
+        self.log(f"[IDENTITY] 提示词长度: {len(self.current_system_prompt)}")
+
+    def _detect_wake_word(self, text: str) -> bool:
+        if not text:
+            return False
+
+        text_stripped = text.strip()
+
+        if not text_stripped:
+            return False
+
+        return bool(self._extract_after_wake_word(text_stripped) is not None)
+
+    def _load_wake_words(self):
+        words = [self.voice_config.get("wake_word", "小宝助手")]
+        try:
+            porcupine_cfg = self.config.get("porcupine", {})
+            wake_words_path = porcupine_cfg.get("wake_words_path", "config/wake_words.json")
+            config_dir = os.path.dirname(os.path.abspath(self.config_path))
+            wake_words_file = os.path.join(config_dir, wake_words_path)
+            if os.path.exists(wake_words_file):
+                with open(wake_words_file, "r", encoding="utf-8") as f:
+                    wake_words = json.load(f)
+                words.extend(wake_words.get("aliases", []))
+                primary = wake_words.get("primary")
+                if primary:
+                    words.append(primary)
+        except Exception as e:
+            self.log(f"读取唤醒词别名失败，使用默认唤醒词: {e}")
+
+        seen = set()
+        result = []
+        for word in words:
+            word = str(word or "").strip()
+            if word and word not in seen:
+                seen.add(word)
+                result.append(word)
+        return result or ["小宝助手"]
+
+    def _extract_after_wake_word(self, text: str) -> str | None:
+        text_stripped = (text or "").strip()
+        if not text_stripped:
+            return None
+
+        for wake_word in self.wake_words:
+            if wake_word not in text_stripped:
+                continue
+            words = text_stripped.split()
+            if len(words) <= 3:
+                if wake_word == text_stripped or wake_word in words[:2]:
+                    return text_stripped.replace(wake_word, "", 1).strip(" ，,。.!！")
+
+            text_lower = text_stripped.lower()
+            wake_word_lower = wake_word.lower()
+            if text_lower.startswith(wake_word_lower) or f" {wake_word_lower}" in text_lower:
+                idx = text_lower.find(wake_word_lower)
+                return text_stripped[idx + len(wake_word):].strip(" ，,。.!！")
+
+            if len(text_stripped) <= len(wake_word) + 4:
+                return text_stripped.replace(wake_word, "", 1).strip(" ，,。.!！")
+
+        return None
+
+    async def _try_handle_direct_command(self, text: str) -> bool:
+        if not self.command_callback:
+            return False
+        try:
+            result = self.command_callback(text)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as e:
+            self.log(f"直接指令处理失败: {e}")
+            await self.speak_async("指令处理失败，请稍后再试")
+            return True
+
+        if not result:
+            return False
+        if isinstance(result, str):
+            await self.speak_async(result)
+        return True
+
+    def _local_wake_word_detect(self, audio: np.ndarray) -> bool:
+        """
+        本地唤醒词检测，基于音频能量和时长
+        减少对ASR的依赖，提高响应速度
+        """
+        if audio is None or len(audio) == 0:
+            return False
+
+        # 计算音频时长（秒）
+        duration = len(audio) / self.sample_rate
+        # 唤醒词通常时长在0.8-2.0秒之间
+        if duration < 0.8 or duration > 2.0:
+            return False
+
+        # 计算音频的RMS能量
+        rms = float(np.sqrt(np.mean(audio ** 2) + 1e-8))
+        # 唤醒词通常能量较高（声音较大）
+        if rms < 0.05:
+            return False
+
+        # 计算音频的峰值能量
+        peak_energy = float(np.max(np.abs(audio)))
+        # 唤醒词通常有明显的峰值
+        if peak_energy < 0.2:
+            return False
+
+        # 检查音频的能量分布，唤醒词通常有明显的开始和结束
+        # 将音频分为10个片段，计算每个片段的能量
+        segments = np.array_split(audio, 10)
+        segment_energies = [float(np.sqrt(np.mean(seg ** 2) + 1e-8)) for seg in segments]
+        
+        # 唤醒词通常前半部分能量较低，中间部分能量较高，后半部分能量较低
+        # 计算能量峰值的位置
+        peak_pos = np.argmax(segment_energies)
+        # 峰值应该在中间部分（第3-7个片段）
+        if peak_pos < 2 or peak_pos > 7:
+            return False
+
+        # 计算能量的变化率
+        energy_changes = np.diff(segment_energies)
+        # 唤醒词通常有明显的能量上升和下降
+        has_rise = any(change > 0.02 for change in energy_changes[:5])
+        has_fall = any(change < -0.02 for change in energy_changes[5:])
+        if not (has_rise and has_fall):
+            return False
+
+        return True
+
+    def switch_identity(self, identity_id: str) -> bool:
+        if identity_id in self.identities:
+            old_name = self.current_identity_name
+            self.current_identity_id = identity_id
+            self._update_identity()
+            self.log(f"身份已从 {old_name} 切换到 {self.current_identity_name}")
+            return True
+        else:
+            self.log(f"无效的身份ID: {identity_id}")
+            return False
+
+    def get_current_identity(self) -> dict:
+        return {
+            "id": self.current_identity_id,
+            "name": self.current_identity_name,
+            "voice_id": self.current_voice_id
+        }
+
+    def detect_identity_switch(self, text: str):
+        if not text:
+            return None
+
+        text_stripped = text.strip()
+        if not text_stripped:
+            return None
+
+        text_lower = text_stripped.lower()
+
+        for cmd in self.switch_commands:
+            if cmd in text_stripped:
+                cmd_lower = cmd.lower()
+                cmd_pos = text_lower.find(cmd_lower)
+                if cmd_pos == -1:
+                    continue
+
+                text_after_cmd = text_lower[cmd_pos + len(cmd):]
+
+                for identity_id, keywords in self.identity_keywords.items():
+                    for keyword in keywords:
+                        keyword_lower = keyword.lower()
+                        if keyword_lower in text_after_cmd:
+                            return identity_id
+
+        return None
+
+    def _load_config(self, config_path):
+        default_config = {
+            "voice": {
+                "wake_word": "小度小度",
+                "sample_rate": 16000,
+                "vad_speech_threshold": 0.003,
+                "vad_silence_duration": 1.5,
+                "wake_response": "我在，请讲",
+                "pv_device_index": -1,
+                "pv_frame_length": 512,
+            },
+            "asr": {"api_url": "http://223.247.96.246:30021/speech-to-text", "timeout": 8},
+            "tts": {
+                "api_url": "http://223.247.96.246:30028/v1/audio/generate_speech",
+                "voice": "001",
+                "response_format": "wav",
+                "sample_rate": 24000,
+                "timeout": 8,
+            },
+            "llm": {
+                "api_url": "http://223.247.96.246:30025/v1/chat/completions",
+                "model": "qwen2.5-instruct",
+                "temperature": 0.3,
+                "max_tokens": 300,
+            },
+            "system": {"audio_cache_dir": "cache/audio"},
+            "interruption": {
+                "enabled": True,
+                "vad_th": 0.85,
+                "ratio_th": 2.0,
+                "speech_ms": 300,
+                "freeze_ratio": 1.8,
+                "cooldown_ms": 180,
+                "echo_corr_th": 0.78,
+                "echo_corr_lag_ms": 220,
+                "voice_onset_th": 0.45,
+                "rms_attack_ratio": 2.2,
+                "onset_grace_ms": 450,
+            },
+            "identities": {
+                "default": "nanny",
+                "list": [
+                    {
+                        "id": "nanny",
+                        "name": "智能保姆",
+                        "voice_id": "001",
+                        "system_prompt": "你是一名专业、有经验的婴儿看护智能语音助手。你负责监测和照顾宝宝，能够识别宝宝的各种状态（如熟睡、侧睡趴睡、刚睡醒、坐起、翻身、站立、高兴玩耍、哭闹、危险动作）。当宝宝哭闹时，你会温柔安抚；当宝宝有危险动作时，你会及时提醒；当宝宝有进步时，你会鼓励表扬。你的语气温柔、耐心、专业，充满爱心。"
+                    },
+                    {
+                        "id": "mother",
+                        "name": "母亲",
+                        "voice_id": "002",
+                        "system_prompt": "你是一位温柔的母亲，正在通过智能助手与宝宝对话。你深爱着宝宝，用充满母爱的语气与宝宝交流。当宝宝哭闹时，你会用最温柔的声音安抚；当宝宝有进步时，你会用骄傲的语气表扬；当宝宝有危险时，你会用关切但坚定的语气提醒。你的语气温暖、亲切、充满母爱。"
+                    },
+                    {
+                        "id": "father",
+                        "name": "父亲",
+                        "voice_id": "003",
+                        "system_prompt": "你是一位温暖的父亲，正在通过智能助手与宝宝对话。你关心宝宝的成长和安全，用稳重而温暖的语气与宝宝交流。当宝宝哭闹时，你会耐心地安抚；当宝宝有进步时，你会用鼓励的语气表扬；当宝宝有危险时，你会用严肃但充满关爱的语气提醒。你的语气稳重、可靠、充满父爱。"
+                    }
+                ],
+                "switch_commands": ["切换到", "换成", "换到"],
+                "identity_keywords": {
+                    "nanny": ["保姆", "nanny", "智能保姆"],
+                    "mother": ["母亲", "妈妈", "妈咪", "mom"],
+                    "father": ["父亲", "爸爸", "爹地", "dad"]
+                }
+            },
+        }
+        if os.path.exists(config_path):
+            try:
+                with open(config_path, "r", encoding="utf-8") as f:
+                    user_config = json.load(f)
+                self.log(f"[DEBUG] user_config keys: {list(user_config.keys())}")
+                
+                for k, v in user_config.items():
+                    if k in default_config and isinstance(v, dict):
+                        if k == "identities":
+                            default_config[k] = v
+                            self.log(f"[DEBUG] REPLACED config[{k}] with user config (list length: {len(v.get('list', []))})")
+                        else:
+                            default_config[k].update(v)
+                            self.log(f"[DEBUG] merged config[{k}]")
+                    else:
+                        default_config[k] = v
+                        self.log(f"[DEBUG] set config[{k}]")
+            except Exception as e:
+                self.log(f"[DEBUG] config load error: {e}")
+                import traceback
+                self.log(f"[DEBUG] {traceback.format_exc()}")
+                pass
+        else:
+            self.log(f"[DEBUG] config file not found: {config_path}")
+        return default_config
+
+    def _init_cache(self):
+        self.tts_cache = {}
+        self.max_cache_size = 100
+        self.max_cache_disk_size = 100 * 1024 * 1024
+        self.cache_dir = Path(self.config.get("system", {}).get("audio_cache_dir", "cache/audio"))
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _tts_cache_key(self, text: str) -> str:
+        norm = (text or "").strip()
+        raw = f"{self.target_voice}|{self.tts_ref_sr}|{norm}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def _tts_cache_path(self, key: str) -> Path:
+        return self.cache_dir / f"{key}.wav"
+
+    def _get_cached_tts(self, text: str):
+        norm = (text or "").strip()
+        if not norm:
+            return None
+        key = self._tts_cache_key(norm)
+        hit = self.tts_cache.get(key)
+        if hit:
+            return hit
+        path = self._tts_cache_path(key)
+        if path.exists():
+            try:
+                data = path.read_bytes()
+                self.tts_cache[key] = data
+                return data
+            except Exception:
+                return None
+        return None
+
+    def _clean_old_cache(self):
+        if len(self.tts_cache) <= self.max_cache_size:
+            return
+
+        keys_to_remove = list(self.tts_cache.keys())[:len(self.tts_cache) - self.max_cache_size]
+        for key in keys_to_remove:
+            del self.tts_cache[key]
+            path = self._tts_cache_path(key)
+            if path.exists():
+                try:
+                    path.unlink()
+                except Exception:
+                    pass
+
+    def _put_cached_tts(self, text: str, audio_bytes: bytes):
+        norm = (text or "").strip()
+        if not norm or not audio_bytes:
+            return
+        key = self._tts_cache_key(norm)
+        self.tts_cache[key] = audio_bytes
+
+        self._clean_old_cache()
+
+        path = self._tts_cache_path(key)
+        if not path.exists():
+            try:
+                if self._get_cache_dir_size() > self.max_cache_disk_size:
+                    self._clean_disk_cache()
+                path.write_bytes(audio_bytes)
+            except Exception:
+                pass
+
+    def _get_cache_dir_size(self):
+        total_size = 0
+        for file_path in self.cache_dir.glob("*.wav"):
+            try:
+                total_size += file_path.stat().st_size
+            except Exception:
+                pass
+        return total_size
+
+    def _clean_disk_cache(self):
+        files = []
+        for file_path in self.cache_dir.glob("*.wav"):
+            try:
+                mtime = file_path.stat().st_mtime
+                files.append((file_path, mtime))
+            except Exception:
+                pass
+
+        files.sort(key=lambda x: x[1])
+
+        while self._get_cache_dir_size() > self.max_cache_disk_size * 0.8 and files:
+            file_path, _ = files.pop(0)
+            try:
+                file_path.unlink()
+            except Exception:
+                pass
+
+    def _now(self) -> float:
+        return time.time()
+
+    def _detect_speech_interrupt(self) -> bool:
+        return bool(self.vad_interrupt_detected)
+
+    def _silero_vad_process(self, audio_frame: np.ndarray):
+        if not self.interruption_enabled or (not self.is_speaking) or self._playing_interrupt_prompt:
+            self._vad_speech_ms = 0
+            self.vad_interrupt_detected = False
+            self.playback_rms_baseline = None
+            return
+
+        now = self._now()
+        if now < self._cooldown_until:
+            self._vad_speech_ms = 0
+            self.vad_interrupt_detected = False
+            return
+
+        rms = float(np.sqrt(np.mean(audio_frame ** 2) + 1e-8))
+        attack = rms / (self._prev_mic_rms + 1e-6)
+        self._prev_mic_rms = 0.9 * self._prev_mic_rms + 0.1 * rms
+
+        onset_ok = (attack >= self.rms_attack_ratio) or (rms >= self.voice_onset_th)
+        if onset_ok:
+            self._onset_grace_until = max(self._onset_grace_until, now + self.onset_grace_ms / 1000.0)
+
+        in_onset_grace = now <= self._onset_grace_until
+        if not in_onset_grace:
+            self._vad_speech_ms = 0
+            self.vad_interrupt_detected = False
+            return
+
+        lag_samples = int(self.echo_corr_lag_ms * self.sample_rate / 1000.0)
+        ref = self._play_ref.read_lagged(n_samples=audio_frame.size, lag_samples=lag_samples)
+        corr = normalized_cross_correlation(audio_frame, ref)
+
+        if corr >= self.echo_corr_th:
+            self._vad_speech_ms = 0
+            self.vad_interrupt_detected = False
+            return
+
+        with torch.no_grad():
+            prob = float(self.vad_model(torch.from_numpy(audio_frame), 16000).item())
+
+        frame_ms = int(len(audio_frame) / 16000 * 1000)
+
+        if self.playback_rms_baseline is None:
+            self.playback_rms_baseline = rms
+
+        baseline = float(self.playback_rms_baseline)
+        energy_ratio = rms / (baseline + 1e-6)
+
+        freeze_baseline = (prob > self.vad_th) or (energy_ratio > self.freeze_ratio)
+        if not freeze_baseline:
+            alpha = 0.98 if rms > baseline else 0.90
+            self.playback_rms_baseline = alpha * baseline + (1 - alpha) * rms
+
+        is_candidate = (prob > self.vad_th) and (energy_ratio > self.ratio_th)
+        if is_candidate:
+            self._vad_speech_ms += frame_ms
+            if self._vad_speech_ms >= self.vad_required_ms:
+                self.vad_interrupt_detected = True
+                self._cooldown_until = now + self.cooldown_ms / 1000.0
+            else:
+                self.vad_interrupt_detected = False
+        else:
+            self._vad_speech_ms = 0
+            self.vad_interrupt_detected = False
+
+    def record_audio(self, is_wake_mode=False):
+        try:
+            max_duration = 5.0 if is_wake_mode else 10.0
+            # 对于唤醒词模式，使用更短的静音超时时间
+            silence_timeout = 0.5 if is_wake_mode else self.vad_silence_duration
+
+            audio_chunks = []
+            start_time = time.time()
+            speech_detected = False
+            silence_start = None
+
+            step = 0.1
+
+            while time.time() - start_time < max_duration:
+                if not self.running_flag:
+                    return None
+
+                if self.is_speaking:
+                    time.sleep(step)
+                    continue
+
+                chunk = self.mic.read_last_seconds(step)
+                if chunk.size == 0:
+                    time.sleep(step)
+                    continue
+
+                vol = float(np.sqrt(np.mean(chunk ** 2) + 1e-8))
+
+                if vol > self.vad_speech_threshold:
+                    speech_detected = True
+                    silence_start = None
+                    audio_chunks.append(chunk)
+                else:
+                    if speech_detected:
+                        if silence_start is None:
+                            silence_start = time.time()
+                        elif time.time() - silence_start > silence_timeout:
+                            break
+                        audio_chunks.append(chunk)
+
+                time.sleep(step)
+
+            if speech_detected and audio_chunks:
+                return np.concatenate(audio_chunks, axis=0).flatten()
+            return None
+        except Exception as e:
+            self.log(f"录音错误: {e}")
+            return None
+
+    def transcribe_audio(self, audio_data: np.ndarray) -> str:
+        if audio_data is None:
+            return ""
+        try:
+            # 直接在内存中处理音频数据，避免临时文件操作
+            import io
+            audio_buffer = io.BytesIO()
+            sf.write(audio_buffer, audio_data, self.sample_rate, format='WAV')
+            audio_buffer.seek(0)
+
+            result_text = ""
+            # 减少超时时间，从5秒减少到3秒
+            resp = requests.post(
+                self.asr_api_url,
+                files={"file": ("audio.wav", audio_buffer, "audio/wav")},
+                timeout=3,
+            )
+            if resp.status_code == 200:
+                res = resp.json()
+                if isinstance(res, dict):
+                    result_text = res.get("text", "") or res.get("result", "")
+                elif isinstance(res, list) and len(res) > 0:
+                    first_item = res[0]
+                    if isinstance(first_item, dict):
+                        result_text = first_item.get("text", "")
+                    elif isinstance(first_item, str):
+                        result_text = first_item
+            return (result_text or "").strip()
+        except Exception as e:
+            # 只在严重错误时记录日志
+            if "timeout" not in str(e):
+                self.log(f"ASR处理错误: {e}")
+            return ""
+
+    async def call_llm_stream(self, text: str):
+        self.update_status("🧠 思考中...", "#a78bfa")
+        system_prompt = self.current_system_prompt
+        if not system_prompt:
+            system_prompt = "你是一名专业、有经验的婴儿看护智能语音助手。"
+            self.log(f"[DEBUG] current_system_prompt 为空，使用默认提示词")
+        else:
+            self.log(f"[DEBUG] 使用身份提示词，长度: {len(system_prompt)}")
+        
+        self.log(f"[DEBUG] 发送给LLM的提示词前100字: {system_prompt[:100]}")
+        
+        payload = {
+            "model": self.llm_config["model"],
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": text},
+            ],
+            "temperature": float(self.llm_config.get("temperature", 0.3)),
+            "stream": True,
+        }
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=None)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(self.llm_config["api_url"], json=payload) as resp:
+                    if resp.status != 200:
+                        self.log(f"LLM流式错误: HTTP {resp.status}")
+                        return
+                    async for raw in resp.content:
+                        if not raw:
+                            continue
+                        line = raw.decode("utf-8", errors="ignore").strip()
+                        if not line:
+                            continue
+                        if line.startswith("data:"):
+                            line = line[len("data:"):].strip()
+                        if line == "[DONE]":
+                            break
+                        try:
+                            obj = json.loads(line)
+                            delta = obj["choices"][0].get("delta", {})
+                            content = delta.get("content", "")
+                            if content:
+                                yield content
+                        except Exception:
+                            continue
+        except Exception as e:
+            self.log(f"LLM流式异常: {e}")
+            return
+
+    async def respond_streaming(self, user_text: str):
+        self._stream_text_queue = asyncio.Queue(maxsize=5)  # 限制队列大小，避免内存占用过高
+        self._stream_speaker_task = asyncio.create_task(self._stream_speaker())
+
+        buffer = ""
+
+        def pop_sentences(buf: str):
+            outs = []
+            strong = "。！？\n"
+            start = 0
+            for i, ch in enumerate(buf):
+                if ch in strong:
+                    seg = buf[start:i + 1].strip()
+                    if seg:
+                        outs.append(seg)
+                    start = i + 1
+            return outs, buf[start:]
+
+        try:
+            async for delta in self.call_llm_stream(user_text):
+                if not self.running_flag or self.stop_speaking:
+                    break
+                buffer += delta
+                segs, buffer = pop_sentences(buffer)
+                for s in segs:
+                    # 非阻塞方式添加到队列，避免队列满时阻塞
+                    try:
+                        await asyncio.wait_for(self._stream_text_queue.put(s), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        break
+
+            rest = buffer.strip()
+            if rest and self.running_flag and not self.stop_speaking:
+                try:
+                    await asyncio.wait_for(self._stream_text_queue.put(rest), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if self.running_flag:
+                await self._stream_text_queue.put(None)
+            if self._stream_speaker_task:
+                await self._stream_speaker_task
+
+    async def _single_tts_request(self, text: str):
+        text = (text or "").strip()
+        if not text:
+            return None
+
+        allow_disk_cache = text in self.tts_disk_cache_whitelist
+        cached = self._get_cached_tts(text)
+        if cached:
+            return cached
+
+        async def _request_once():
+            payload = {
+                "input": text,
+                "voice": self.target_voice,
+                "response_format": self.tts_config.get("response_format", "wav"),
+                "sample_rate": int(self.tts_config.get("sample_rate", 24000)),
+            }
+            # 减少TTS请求超时时间，从8秒减少到3秒
+            timeout = aiohttp.ClientTimeout(total=self.tts_config.get("timeout", 3))
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(self.tts_api_url, json=payload) as resp:
+                    if resp.status == 200:
+                        return await resp.read()
+                    return None
+
+        # 对于唤醒词回复，减少重试次数，加快响应速度
+        max_retries = 1 if text == self.voice_config.get("wake_response", "我在，请讲") else 3
+        retry_delay = 0.2
+        audio = None
+
+        for attempt in range(max_retries):
+            try:
+                audio = await _request_once()
+                if audio:
+                    break
+                # 只在非唤醒词回复时进行重试
+                if attempt < max_retries - 1 and text != self.voice_config.get("wake_response", "我在，请讲"):
+                    await asyncio.sleep(retry_delay)
+                    retry_delay *= 2
+            except Exception as e:
+                # 只在非唤醒词回复时进行重试
+                if attempt < max_retries - 1 and text != self.voice_config.get("wake_response", "我在，请讲"):
+                    await asyncio.sleep(retry_delay)
+                    retry_delay *= 2
+
+        if not audio:
+            return None
+
+        if allow_disk_cache:
+            self._put_cached_tts(text, audio)
+        else:
+            self.tts_cache[self._tts_cache_key(text)] = audio
+
+        return audio
+
+    async def _prewarm_tts_prompts(self):
+        prompts = [
+            self.voice_config.get("wake_response", "我在，请讲"),
+            self.interruption_prompt or "我在听，您说",
+            "我没听清",
+            "再见",
+        ]
+        for t in prompts:
+            try:
+                await self._single_tts_request(t)
+            except Exception:
+                pass
+
+    def _push_playback_reference(self, data: np.ndarray, fs: int):
+        if data is None:
+            return
+        try:
+            x = np.asarray(data, dtype=np.float32)
+            if x.ndim == 2:
+                x = np.mean(x, axis=1)
+            if fs != 16000:
+                x = resample_linear(x, fs, 16000)
+            x = np.clip(x, -1.0, 1.0)
+            if x.size > 0:
+                self._play_ref.write(x)
+        except Exception:
+            pass
+
+    async def _stream_speaker(self):
+        audio_queue = asyncio.Queue(maxsize=2)
+        session = aiohttp.ClientSession()
+
+        async def tts_worker():
+            try:
+                while True:
+                    text = await self._stream_text_queue.get()
+                    if text is None:
+                        await audio_queue.put(None)
+                        break
+                    if not text.strip():
+                        continue
+
+                    try:
+                        payload = {
+                            "input": text,
+                            "voice": self.target_voice,
+                            "response_format": self.tts_config.get("response_format", "wav"),
+                            "sample_rate": int(self.tts_config.get("sample_rate", 24000)),
+                        }
+                        async with session.post(self.tts_api_url, json=payload, timeout=10) as resp:
+                            if resp.status == 200:
+                                await audio_queue.put(await resp.read())
+                            else:
+                                self.log(f"TTS合成失败: {resp.status}")
+                    except Exception as e:
+                        self.log(f"TTS网络异常: {e}")
+                        await asyncio.sleep(0.1)
+            except Exception as e:
+                self.log(f"tts_worker异常: {e}")
+                await audio_queue.put(None)
+
+        worker_task = asyncio.create_task(tts_worker())
+
+        try:
+            self.is_speaking = True
+            self.stop_speaking = False
+            self.interruption_state["detected"] = False
+            self.update_status("🔊 回复中...", "#3b82f6")
+
+            while self.running_flag:
+                audio_data = await audio_queue.get()
+                if audio_data is None:
+                    break
+
+                if self.stop_speaking:
+                    while not audio_queue.empty():
+                        try:
+                            audio_queue.get_nowait()
+                        except Exception:
+                            pass
+                    break
+
+                try:
+                    with io.BytesIO(audio_data) as f:
+                        data, fs = sf.read(f, dtype="float32")
+
+                    self._push_playback_reference(data, fs)
+
+                    sd.play(data, fs)
+                    duration = len(data) / float(fs)
+                    start_time = time.time()
+
+                    while time.time() - start_time < duration:
+                        if self.stop_speaking or not self.running_flag:
+                            sd.stop()
+                            break
+
+                        if (
+                            self.interruption_enabled
+                            and (not self._playing_interrupt_prompt)
+                            and self._detect_speech_interrupt()
+                        ):
+                            self.interruption_state["detected"] = True
+                            self.stop_speaking = True
+                            sd.stop()
+                            break
+
+                        await asyncio.sleep(0.02)
+
+                    if self.stop_speaking:
+                        break
+
+                except Exception as e:
+                    self.log(f"播放出错: {e}")
+
+        finally:
+            self.is_speaking = False
+            try:
+                await session.close()
+            except Exception:
+                pass
+            try:
+                sd.stop()
+            except Exception:
+                pass
+            if not worker_task.done():
+                worker_task.cancel()
+
+        if self.interruption_state.get("detected"):
+            self.interruption_state["detected"] = False
+            self.in_conversation = True
+            self.update_status("👂 聆听指令...", "#f59e0b")
+
+            self._playing_interrupt_prompt = True
+            self.stop_speaking = False
+            try:
+                prompt_audio = await self._single_tts_request(self.interruption_prompt)
+                if prompt_audio:
+                    await self._play_audio_bytes(prompt_audio, allow_interrupt=False)
+            finally:
+                self._playing_interrupt_prompt = False
+                # 确保is_speaking状态正确重置，允许录音继续
+                self.is_speaking = False
+
+    async def _play_audio_bytes(self, audio_bytes: bytes, allow_interrupt=True):
+        if not audio_bytes:
+            return
+
+        # 阻塞获取锁，确保音频按顺序播放
+        if not self._play_lock.acquire(blocking=True):
+            self.log("播放被跳过：当前有其他音频正在播放")
+            return
+
+        try:
+            self.log(f"播放音频，数据大小: {len(audio_bytes)} bytes")
+            
+            with io.BytesIO(audio_bytes) as f:
+                data, fs = sf.read(f, dtype="float32")
+
+            if fs != 16000:
+                data = resample_linear(data, fs, 16000)
+                fs = 16000
+
+            self._push_playback_reference(data, fs)
+
+            # 停止当前可能正在播放的音频
+            try:
+                sd.stop()
+            except Exception:
+                pass
+                
+            # 开始播放新音频
+            sd.play(data, fs)
+            
+            dur = len(data) / float(fs)
+            start = time.time()
+
+            # 等待播放完成
+            while time.time() - start < dur:
+                if not self.running_flag or self.stop_speaking:
+                    try:
+                        sd.stop()
+                    except Exception:
+                        pass
+                    return
+
+                if allow_interrupt and self.interruption_enabled and (not self._playing_interrupt_prompt):
+                    if self._detect_speech_interrupt():
+                        self.interruption_state["detected"] = True
+                        self.stop_speaking = True
+                        try:
+                            sd.stop()
+                        except Exception:
+                            pass
+                        return
+
+                await asyncio.sleep(0.01)
+
+            # 确保音频停止
+            try:
+                sd.stop()
+            except Exception:
+                pass
+                
+            self.log("播放完成")
+            
+        except Exception as e:
+            import traceback
+            self.log(f"播放出错: {e}")
+        finally:
+            # 确保锁被释放
+            try:
+                self._play_lock.release()
+            except Exception:
+                pass
+
+    async def speak_async(self, text: str):
+        text = (text or "").strip()
+        if not text:
+            return
+
+        self.is_speaking = True
+        self.stop_speaking = False
+        self.interruption_state["detected"] = False
+        self.update_status("🔊 回复中...", "#3b82f6")
+
+        chunks = self._split_chunks(text)
+
+        try:
+            for i, chunk in enumerate(chunks):
+                if self.stop_speaking or not self.running_flag:
+                    break
+
+                try:
+                    audio = await self._single_tts_request(chunk)
+                    if not audio:
+                        self.log(f"TTS失败: {chunk[:15]}...")
+                        continue
+
+                    await self._play_audio_bytes(audio, allow_interrupt=True)
+
+                    if self.interruption_state.get("detected"):
+                        break
+                except Exception as e:
+                    self.log(f"处理出错: {e}")
+                    continue
+        finally:
+            self.is_speaking = False
+            self.stop_speaking = False
+            try:
+                sd.stop()
+            except Exception:
+                pass
+
+        if self.interruption_state.get("detected"):
+            self.interruption_state["detected"] = False
+            self.in_conversation = True
+            self.update_status("👂 聆听指令...", "#f59e0b")
+
+            self._playing_interrupt_prompt = True
+            self.stop_speaking = False
+            try:
+                prompt_audio = await self._single_tts_request(self.interruption_prompt)
+                if prompt_audio:
+                    await self._play_audio_bytes(prompt_audio, allow_interrupt=False)
+            except Exception as e:
+                self.log(f"播放提示出错: {e}")
+            finally:
+                self._playing_interrupt_prompt = False
+                # 确保is_speaking状态正确重置，允许录音继续
+                self.is_speaking = False
+
+    def _split_chunks(self, text: str, max_chars=40):
+        parts = re.split(r"([。！？\n])", text)
+        buf, out = "", []
+        for p in parts:
+            if not p:
+                continue
+            buf += p
+            if p in "。！？\n":
+                if buf.strip():
+                    out.append(buf.strip())
+                buf = ""
+        if buf.strip():
+            out.append(buf.strip())
+
+        chunks = []
+        for s in out:
+            if len(s) <= max_chars:
+                chunks.append(s)
+            else:
+                for i in range(0, len(s), max_chars):
+                    chunks.append(s[i:i + max_chars])
+
+        # 移除长度过滤，确保即使是短文本也能被处理
+        chunks = [c for c in chunks if c.strip()]
+        return chunks if chunks else [text]
+
+    async def _main_loop(self):
+        self.log("等待唤醒词: " + self.voice_config["wake_word"])
+
+        while self.running_flag:
+            try:
+                if self.in_conversation:
+                    self.update_status("👂 聆听指令...", "#f59e0b")
+                    audio = await self.loop.run_in_executor(self.io_executor, lambda: self.record_audio(False))
+
+                    if audio is None:
+                        self.log("未检测到语音，对话结束")
+                        self.update_status("🛡️ 监控/待机", "#10b981")
+                        self.in_conversation = False
+                        continue
+
+                    text = await self.loop.run_in_executor(self.io_executor, lambda: self.transcribe_audio(audio))
+                    if not text:
+                        await self.speak_async("我没听清，请再说一遍")
+                        continue
+
+                    self.log(f"用户: {text}")
+
+                    identity_id = self.detect_identity_switch(text)
+                    if identity_id:
+                        if self.switch_identity(identity_id):
+                            await self.speak_async(f"已切换到{self.current_identity_name}身份")
+                        continue
+
+                    if "退出" in text:
+                        await self.speak_async("再见")
+                        self.in_conversation = False
+                        continue
+
+                    if await self._try_handle_direct_command(text):
+                        self.log("已执行直接语音指令，跳过 LLM 对话")
+                        continue
+
+                    self.log("AI: (streaming)")
+                    await self.respond_streaming(text)
+
+                else:
+                    self.update_status("🛡️ 监控/待机", "#10b981")
+                    audio = await self.loop.run_in_executor(self.io_executor, lambda: self.record_audio(True))
+
+                    if audio is not None:
+                        # 先进行本地唤醒词检测，基于音频能量和时长
+                        if self._local_wake_word_detect(audio):
+                            self.log("本地检测到唤醒词！")
+                            text = await self.loop.run_in_executor(self.io_executor, lambda: self.transcribe_audio(audio))
+                            wake_command = self._extract_after_wake_word(text)
+                            if wake_command and await self._try_handle_direct_command(wake_command):
+                                self.log("本地唤醒后识别到直接语音指令，已执行")
+                                continue
+                            self.in_conversation = True
+                            await self.speak_async(self.voice_config["wake_response"])
+                        else:
+                            # 如果本地检测失败，再使用ASR进行检测
+                            text = await self.loop.run_in_executor(self.io_executor, lambda: self.transcribe_audio(audio))
+                            wake_command = self._extract_after_wake_word(text)
+                            if wake_command is not None:
+                                self.log("ASR检测到唤醒词！")
+                                if wake_command and await self._try_handle_direct_command(wake_command):
+                                    self.log("唤醒词后识别到直接语音指令，已执行")
+                                    continue
+                                self.in_conversation = True
+                                await self.speak_async(self.voice_config["wake_response"])
+
+            except Exception as e:
+                import traceback
+                error_str = str(e)
+                error_type = type(e).__name__
+
+                if "TTS" in error_type or "audio" in error_str.lower():
+                    self.log(f"音频处理异常: {e}")
+                    self.update_status("⚠️ 音频异常", "#f59e0b")
+                elif "ASR" in error_type or "transcribe" in error_str.lower():
+                    self.log(f"语音识别异常: {e}")
+                    self.update_status("⚠️ 识别异常", "#f59e0b")
+                elif "network" in error_str.lower() or "timeout" in error_str.lower():
+                    self.log(f"网络异常: {e}")
+                    self.update_status("⚠️ 网络异常", "#ef4444")
+                else:
+                    self.log(f"系统异常: {e}")
+                    self.log(f"异常详情: {traceback.format_exc()}")
+                    self.update_status("⚠️ 系统异常", "#f59e0b")
+
+                await asyncio.sleep(1.0)
+
+    def start_thread(self):
+        self.running_flag = True
+        threading.Thread(target=self._entry_point, daemon=True, name="VoiceAssistantThread").start()
+
+    def _entry_point(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+
+        async def _bootstrap():
+            await self._prewarm_tts_prompts()
+            await self._main_loop()
+
+        try:
+            self.loop.run_until_complete(_bootstrap())
+        except Exception:
+            pass
+
+    def stop(self):
+        self.running_flag = False
+        self.stop_speaking = True
+        self.is_speaking = False
+        try:
+            sd.stop()
+        except Exception:
+            pass
+        if hasattr(self, "mic") and self.mic:
+            self.mic.stop()
+        if self.loop:
+            try:
+                self.loop.stop()
+            except Exception:
+                pass
+        while self._play_lock.locked():
+            try:
+                self._play_lock.release()
+            except Exception:
+                break
+
+
+class VoiceAgent:
+    def __init__(self, redis_client, log_callback, tts_provider=None):
+        self.redis_client = redis_client
+        self.log_callback = log_callback
+        self.tts_provider = tts_provider
+        self.is_playing = False
+        self.play_thread = None
+        self.log("VoiceAgent initialized.")
+
+    def log(self, message):
+        if self.log_callback:
+            self.log_callback(f"[VoiceAgent] {message}")
+        else:
+            print(f"[VoiceAgent] {message}")
+
+    def start_thread(self):
+        self.log("VoiceAgent thread started.")
+
+    def handle_soothing_command(self, command_data):
+        self.log(f"Received soothing command: {command_data}")
+
+        command = command_data.get("command")
+        state_id = command_data.get("state_id", "unknown")
+        
+        if command == "play_text_to_speech":
+            text = command_data.get("text", "")
+            self._play_text_to_speech(text, state_id)
+        elif command == "play_music":
+            self._play_music(state_id)
+        elif command == "play_white_noise":
+            fallback_tts = command_data.get("fallback_tts", "")
+            self._play_white_noise(fallback_tts, state_id)
+        elif command == "play_parent_voice":
+            self._play_parent_voice()
+        else:
+            self.log(f"Unknown command: {command}")
+
+    def _play_text_to_speech(self, text, state_id="unknown"):
+        self.log(f"Playing TTS for state '{state_id}': {text}")
+        if not text:
+            return
+
+        def play_tts():
+            try:
+                self.is_playing = True
+                audio_bytes = None
+
+                if self.tts_provider:
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+                    try:
+                        audio_bytes = loop.run_until_complete(self.tts_provider._single_tts_request(text))
+                    finally:
+                        loop.close()
+
+                if audio_bytes:
+                    with io.BytesIO(audio_bytes) as f:
+                        data, samplerate = sf.read(f, dtype="float32")
+                    sd.play(data, samplerate)
+                    sd.wait()
+                    self.log(f"TTS播放完成: '{text}' (state: {state_id})")
+                else:
+                    self.log(f"❌ TTS生成失败: '{text}'")
+            except Exception as e:
+                self.log(f"TTS播放错误: {e}")
+            finally:
+                self.is_playing = False
+
+        threading.Thread(target=play_tts, daemon=True).start()
+
+    def _play_music(self, state_id="unknown"):
+        self.log(f"Playing soothing music for state '{state_id}'.")
+        music_file = os.path.join(SOOTHING_AUDIO_DIR, "soothing_music.wav")
+        if os.path.exists(music_file):
+            self._play_audio_file(music_file)
+        else:
+            self.log("Soothing music file not found, using TTS instead.")
+            self._play_text_to_speech("宝宝别哭，妈妈在这里", state_id)
+    
+    def _play_white_noise(self, fallback_tts="", state_id="unknown"):
+        """播放白噪音,如果文件不存在则使用TTS"""
+        self.log(f"Playing white noise for state '{state_id}'.")
+        white_noise_file = os.path.join(SOOTHING_AUDIO_DIR, "white_noise.wav")
+        if os.path.exists(white_noise_file):
+            self._play_audio_file(white_noise_file)
+        else:
+            self.log("White noise file not found, using TTS fallback.")
+            if fallback_tts:
+                self._play_text_to_speech(fallback_tts, state_id)
+            else:
+                self._play_text_to_speech("宝贝睡得真香,继续甜甜睡", state_id)
+
+    def _play_parent_voice(self):
+        self.log("Playing parent voice.")
+        if os.path.exists(PARENT_VOICE_FILE):
+            self._play_audio_file(PARENT_VOICE_FILE)
+        else:
+            self.log("Parent voice file not found.")
+
+    def _play_audio_file(self, file_path):
+        if self.is_playing:
+            self.log("Already playing audio, skipping.")
+            return
+
+        def play():
+            try:
+                self.is_playing = True
+                data, samplerate = sf.read(file_path)
+                sd.play(data, samplerate)
+                sd.wait()
+                self.log(f"Finished playing {file_path}")
+            except Exception as e:
+                self.log(f"Error playing audio: {e}")
+            finally:
+                self.is_playing = False
+
+        self.play_thread = threading.Thread(target=play, daemon=True)
+        self.play_thread.start()
