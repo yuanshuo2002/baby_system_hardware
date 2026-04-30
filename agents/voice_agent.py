@@ -164,6 +164,7 @@ class MicMonitor:
         self._running = False
         self._thread = None
         self._recorder = None
+        self._vad_frame_counter = 0
 
         self._buf_lock = threading.Lock()
         self._buf = np.zeros(int(self.sample_rate * max_seconds), dtype=np.float32)
@@ -181,13 +182,31 @@ class MicMonitor:
         def run():
             try:
                 while self._running:
-                    frame = self._recorder.read()
-                    audio_i16 = np.asarray(frame, dtype=np.int16)
-                    audio_f32 = audio_i16.astype(np.float32) / 32768.0
+                    try:
+                        frame = self._recorder.read()
+                        audio_i16 = np.asarray(frame, dtype=np.int16)
+                        audio_f32 = audio_i16.astype(np.float32) / 32768.0
 
-                    self.assistant._latest_mic_frame = audio_f32
-                    self.assistant._silero_vad_process(audio_f32)
-                    self._write_ring(audio_f32)
+                        self.assistant._latest_mic_frame = audio_f32
+                        do_vad = True
+                        if (
+                            getattr(self.assistant, "is_speaking", False)
+                            and self.assistant.interruption_enabled
+                            and not self.assistant._playing_interrupt_prompt
+                        ):
+                            stride = max(1, int(getattr(self.assistant, "_mic_vad_stride", 2)))
+                            self._vad_frame_counter += 1
+                            if self._vad_frame_counter % stride != 0:
+                                do_vad = False
+                        else:
+                            self._vad_frame_counter = 0
+
+                        if do_vad:
+                            self.assistant._silero_vad_process(audio_f32)
+                        self._write_ring(audio_f32)
+                    except Exception as e:
+                        self.assistant.log(f"MicMonitor 单帧异常: {e}")
+                        time.sleep(0.02)
             except Exception as e:
                 self.assistant.log(f"MicMonitor 错误: {e}")
             finally:
@@ -284,6 +303,19 @@ class IntegratedVoiceAssistant:
         self.iflytek_cfg = iflytek_cfg
         self._ifly_ws_asr_enabled = bool(iflytek_cfg.get("websocket_asr_enabled", False))
         self._ifly_ws_fallback_http = bool(iflytek_cfg.get("websocket_fallback_http", True))
+        self._ifly_ws_asr_effective = False
+        if self._ifly_ws_asr_enabled:
+            try:
+                from core.iflytek_ws_asr import iflytek_ws_credentials_ready
+
+                self._ifly_ws_asr_effective = iflytek_ws_credentials_ready(self.config)
+            except Exception:
+                self._ifly_ws_asr_effective = False
+            if not self._ifly_ws_asr_effective:
+                self.log(
+                    "提示：已开启 iflytek.websocket_asr_enabled，但未检测到 IFLYTEK_APP_ID / API_KEY / API_SECRET；"
+                    "将直接使用 asr.api_url 的 HTTP 识别。若仅用 HTTP，可将 websocket_asr_enabled 设为 false。"
+                )
         self.tts_api_url = self.tts_config["api_url"]
         self.target_voice = self.tts_config["voice"]
         self.local_tts_fallback_enabled = bool(self.tts_config.get("local_fallback_enabled", False))
@@ -331,6 +363,7 @@ class IntegratedVoiceAssistant:
 
         device_index = int(self.voice_config.get("pv_device_index", -1))
         frame_length = int(self.voice_config.get("pv_frame_length", 512))
+        self._mic_vad_stride = max(1, int(self.voice_config.get("vad_process_stride", 2)))
         self.mic = MicMonitor(device_index=device_index, assistant=self, frame_length=frame_length, max_seconds=25)
         self.mic.start()
 
@@ -934,8 +967,8 @@ class IntegratedVoiceAssistant:
         if audio_data is None:
             return ""
 
-        # 科大讯飞 WebSocket 听写（方言等），优先于 HTTP，避免与同凭证的网关「重复计费」时请关 fallback
-        if self._ifly_ws_asr_enabled:
+        # 科大讯飞 WebSocket 听写（方言等）：仅在三要素齐全且配置开启时启用，避免无凭证时每句都报错
+        if self._ifly_ws_asr_effective:
             try:
                 from core.iflytek_ws_asr import transcribe_numpy_with_config
 
@@ -952,7 +985,12 @@ class IntegratedVoiceAssistant:
             except Exception as e:
                 self.log(f"讯飞 WebSocket ASR 失败: {e}")
             if not self._ifly_ws_fallback_http:
+                self.log(
+                    "ASR：讯飞 WebSocket 得到空文本或报错，且 iflytek.websocket_fallback_http=false，"
+                    "已跳过 HTTP 兜底，系统将提示「没听清」。请改为 true（推荐），或检查 .env 中 IFLYTEK_* 凭证与网络。"
+                )
                 return ""
+            self.log("ASR：讯飞 WebSocket 无有效文字，改用 asr.api_url HTTP 兜底")
 
         try:
             # 直接在内存中处理音频数据，避免临时文件操作

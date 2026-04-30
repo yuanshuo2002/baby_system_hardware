@@ -442,18 +442,23 @@ class IFlytekASRClient:
 
     def transcribe(self, wav_bytes: bytes) -> str:
         iflytek_cfg = self.full_config.get("iflytek", {})
-        if bool(iflytek_cfg.get("websocket_asr_enabled", False)):
+        ws_on = bool(iflytek_cfg.get("websocket_asr_enabled", False))
+        if ws_on:
             try:
-                from core.iflytek_ws_asr import transcribe_wav_bytes_with_config
+                from core.iflytek_ws_asr import iflytek_ws_credentials_ready, transcribe_wav_bytes_with_config
+            except ImportError:
+                iflytek_ws_credentials_ready = lambda _c: False  # type: ignore
 
-                txt = transcribe_wav_bytes_with_config(wav_bytes, self.full_config, self.speach_type)
-                txt = (txt or "").strip()
-                if txt:
-                    return txt
-            except Exception as e:
-                log(f"讯飞 WebSocket ASR 失败: {e}")
-            if not bool(iflytek_cfg.get("websocket_fallback_http", True)):
-                return ""
+            if iflytek_ws_credentials_ready(self.full_config):
+                try:
+                    txt = transcribe_wav_bytes_with_config(wav_bytes, self.full_config, self.speach_type)
+                    txt = (txt or "").strip()
+                    if txt:
+                        return txt
+                except Exception as e:
+                    log(f"讯飞 WebSocket ASR 失败: {e}")
+                if not bool(iflytek_cfg.get("websocket_fallback_http", True)):
+                    return ""
 
         if self.enabled:
             try:

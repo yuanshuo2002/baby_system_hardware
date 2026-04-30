@@ -501,10 +501,14 @@ class VideoAgent:
     def __init__(self, redis_client, log_callback, vision_config=None):
         self.redis_client = redis_client
         self.log_callback = log_callback
+        vc = vision_config or {}
+        self.preview_face_stride = max(1, int(vc.get("preview_face_detect_stride", 3)))
+        self._preview_frame_seq = 0
+        self._cached_faces = None
         self.face_system = FaceRecognitionSystem(
             log_callback=self.log_msg,
             result_callback=self._handle_face_analysis_result,
-            vision_config=vision_config,
+            vision_config=vc,
         )
         self.face_cascade = None if self.face_system.net is not None else self._load_face_cascade()
         self.log("VideoAgent initialized with FaceRecognitionSystem.")
@@ -583,17 +587,23 @@ class VideoAgent:
     def process_frame(self, frame):
         # 添加帧到视频录制器（使用原始帧，不包含检测框）
         self.face_system.video_recorder.add_frame(frame)
-        
-        faces = self.face_system.detect_faces(frame)
 
-        if faces is None:
-            if self.face_cascade is None:
-                faces = []
-            else:
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                faces = self.face_cascade.detectMultiScale(gray, 1.1, 4)
+        self._preview_frame_seq += 1
+        run_detect = (self._preview_frame_seq % self.preview_face_stride == 1) or (self._cached_faces is None)
 
-        if faces is not None and len(faces) > 0:
+        if run_detect:
+            faces = self.face_system.detect_faces(frame)
+            if faces is None:
+                if self.face_cascade is None:
+                    faces = []
+                else:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    faces = self.face_cascade.detectMultiScale(gray, 1.1, 4)
+            self._cached_faces = faces
+        else:
+            faces = self._cached_faces if self._cached_faces is not None else []
+
+        if faces is not None and len(faces) > 0 and run_detect:
             self.face_system.trigger_recognition(frame)
 
         response = self.get_face_recognition_response()

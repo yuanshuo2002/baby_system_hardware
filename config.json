@@ -5,6 +5,7 @@
     "vad_enabled": true,
     "vad_speech_threshold": 0.003,
     "vad_silence_duration": 1.2,
+    "vad_process_stride": 2,
     "max_recording_duration": 6,
     "wake_max_recording_duration": 5,
     "tts_enabled": true,
@@ -32,7 +33,7 @@
     "api_secret_env": "IFLYTEK_API_SECRET",
     "speach_type": "mandarin",
     "websocket_asr_enabled": true,
-    "websocket_fallback_http": false,
+    "websocket_fallback_http": true,
     "websocket_timeout_sec": 25,
     "vad_eos_ms": 3000,
     "iat_ws_host": "ws-api.xfyun.cn",
@@ -91,7 +92,8 @@
     "action_api_url": "http://223.247.96.246:30006/api/vlm/request_vl_url_multi",
     "storage_url": "http://223.247.96.246:30006/api/faceunderstand/add",
     "upload_url": "http://223.247.96.246:30001/vlm_api/upload",
-    "list_url": "http://223.247.96.246:30006/api/faceunderstand/list"
+    "list_url": "http://223.247.96.246:30006/api/faceunderstand/list",
+    "preview_face_detect_stride": 3
   },
   "radar": {
     "api_url": "http://223.247.96.246:30006/api/r60abd1/get_by_deviceid/R60ABD1",

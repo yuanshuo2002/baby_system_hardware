@@ -25,6 +25,30 @@ MAIN_TEXT = "#5A5A5A"
 SECONDARY_TEXT = "#948A75"
 
 
+def _load_project_dotenv() -> None:
+    """从项目根目录 .env 读取 KEY=VALUE（不覆盖已存在的环境变量），便于 IFLYTEK_* 等密钥生效。"""
+    env_path = Path(__file__).resolve().parent / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        text = env_path.read_text(encoding="utf-8")
+        if text.startswith("\ufeff"):
+            text = text[1:]
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except OSError:
+        pass
+
+
 class BabyAgentSystem:
     def __init__(self, ui_app: SmartCribApp):
         self.ui_app = ui_app
@@ -572,6 +596,7 @@ class BabyAgentSystem:
 
 
 if __name__ == "__main__":
+    _load_project_dotenv()
     app = SmartCribApp()
 
     redis_client = getattr(app, "redis_client", None)

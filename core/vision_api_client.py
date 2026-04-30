@@ -1,3 +1,4 @@
+import hashlib
 import requests
 import threading
 import time
@@ -32,7 +33,8 @@ class VisionAPIClient:
         self._thread: Optional[threading.Thread] = None
         self._last_check_time: Optional[str] = None
         self._processed_ids: set = set()
-        
+        self._bootstrap_pending = True
+
         self._danger_callback: Optional[Callable[[Dict[str, Any]], None]] = None
         self._check_interval = 5  # 默认每5秒检查一次
         self._current_interval = self._check_interval
@@ -99,6 +101,16 @@ class VisionAPIClient:
         if now - self._last_error_log_time >= self._error_log_interval:
             self._last_error_log_time = now
             self.log(message)
+
+    def _stable_item_key(self, item: Dict[str, Any]) -> str:
+        raw_id = item.get("id")
+        if raw_id not in (None, ""):
+            return f"id:{raw_id}"
+        ts = str(item.get("timestamp") or "")
+        url = str(item.get("imgurl") or "")
+        content = str(item.get("imgcontent") or "")[:240]
+        blob = f"{ts}|{url}|{content}".encode("utf-8", errors="ignore")
+        return "h:" + hashlib.sha256(blob).hexdigest()[:40]
     
     def _classify_category(self, imgcontent: str) -> Optional[str]:
         """根据描述内容分类，返回对应的类别"""
@@ -119,6 +131,7 @@ class VisionAPIClient:
     
     def _process_vision_item(self, item: Dict[str, Any]):
         """处理单个视觉数据项"""
+        key = self._stable_item_key(item)
         item_id = item.get("id")
         imgcontent = item.get("imgcontent", "")
         timestamp = item.get("timestamp", "")
@@ -126,11 +139,10 @@ class VisionAPIClient:
         videofile = item.get("videofile", "")
         
         # 检查是否已经处理过
-        if item_id in self._processed_ids:
+        if key in self._processed_ids:
             return
         
-        # 添加到已处理集合（限制集合大小，防止内存无限增长）
-        self._processed_ids.add(item_id)
+        self._processed_ids.add(key)
         if len(self._processed_ids) > 1000:
             # 保留最近的500个ID
             self._processed_ids = set(list(self._processed_ids)[-500:])
@@ -180,11 +192,18 @@ class VisionAPIClient:
             try:
                 vision_list = self._fetch_vision_data()
                 if vision_list is not None:
-                    # 更新UI
                     self._update_ui(vision_list)
-                    # 按时间顺序处理（先处理旧的）
-                    for item in reversed(vision_list):
-                        self._process_vision_item(item)
+                    if self._bootstrap_pending:
+                        for item in vision_list:
+                            self._processed_ids.add(self._stable_item_key(item))
+                        self._bootstrap_pending = False
+                        self.log(
+                            "首包视觉列表已用于界面展示；历史条目已全部标记为已处理，"
+                            "不会再次触发 LangGraph/模拟类状态链路"
+                        )
+                    else:
+                        for item in reversed(vision_list):
+                            self._process_vision_item(item)
             except Exception as e:
                 self.log(f"检查循环异常: {e}")
             
@@ -204,6 +223,7 @@ class VisionAPIClient:
             return
         
         self._running = True
+        self._bootstrap_pending = True
         self._thread = threading.Thread(target=self._check_loop, daemon=True, name="VisionAPIChecker")
         self._thread.start()
         self.log(f"视觉API监控已启动，检查间隔: {self._check_interval}秒")

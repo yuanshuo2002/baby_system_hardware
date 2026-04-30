@@ -608,6 +608,18 @@ class SmartCribApp(ctk.CTk):
             radar_data: 雷达数据字典
         """
         def _update():
+            lbls = getattr(self, "radar_data_labels", None) or {}
+            if not lbls:
+                return
+            try:
+                _body()
+            except Exception as e:
+                try:
+                    self.log_msg(f"雷达界面更新异常: {e}")
+                except Exception:
+                    pass
+
+        def _body():
             # 更新心率
             heart_rate = radar_data.get('heart_rate')
             if heart_rate is not None:
@@ -1106,55 +1118,72 @@ class SmartCribApp(ctk.CTk):
                 time.sleep(0.01)
                 continue
 
-            with self._video_cap_lock:
-                cap = self.video_cap
-                if not cap or not cap.isOpened():
+            try:
+                with self._video_cap_lock:
+                    cap = self.video_cap
+                    if not cap or not cap.isOpened():
+                        break
+                    ret, frame = cap.read()
+                if not ret or frame is None:
                     break
-                ret, frame = cap.read()
-            if not ret:
-                break
 
-            frame = cv2.flip(frame, 1)
+                frame = cv2.flip(frame, 1)
 
-            # 使用video_agent处理帧（人脸检测、文字显示等）
-            if hasattr(self, '_system') and hasattr(self._system, 'video_agent'):
-                processed_frame, faces = self._system.video_agent.process_frame(frame)
-            else:
-                processed_frame = frame
+                if hasattr(self, '_system') and hasattr(self._system, 'video_agent'):
+                    try:
+                        processed_frame, faces = self._system.video_agent.process_frame(frame)
+                    except Exception as e:
+                        try:
+                            self.after(0, lambda msg=str(e): self.log_msg(f"[摄像头] 帧处理异常: {msg}"))
+                        except Exception:
+                            pass
+                        processed_frame = frame
+                else:
+                    processed_frame = frame
 
-            frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
-            img = Image.fromarray(frame_rgb)
+                if processed_frame is None or not hasattr(processed_frame, 'shape'):
+                    processed_frame = frame
 
-            target_width = 640
-            target_height = 480
+                frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
+                img = Image.fromarray(frame_rgb)
 
-            img_ratio = img.width / img.height
-            target_ratio = target_width / target_height
+                target_width = 640
+                target_height = 480
 
-            if img_ratio > target_ratio:
-                new_width = target_width
-                new_height = int(new_width / img_ratio)
-            else:
-                new_height = target_height
-                new_width = int(new_height * img_ratio)
+                img_ratio = img.width / img.height
+                target_ratio = target_width / target_height
 
-            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
+                if img_ratio > target_ratio:
+                    new_width = target_width
+                    new_height = int(new_width / img_ratio)
+                else:
+                    new_height = target_height
+                    new_width = int(new_height * img_ratio)
 
-            ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(new_width, new_height))
+                img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
-            def _update_video():
+                ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(new_width, new_height))
+
+                def _update_video():
+                    try:
+                        if self.is_monitoring and self.winfo_exists() and self.state() != 'iconic' and not self.is_configuring:
+                            self.video_label.configure(image=ctk_img, text="")
+                            self.video_label.image = ctk_img
+                    except Exception:
+                        pass
+
                 try:
-                    if self.is_monitoring and self.winfo_exists() and self.state() != 'iconic' and not self.is_configuring:
-                        self.video_label.configure(image=ctk_img, text="")
-                        self.video_label.image = ctk_img
+                    self.after(0, _update_video)
+                except Exception:
+                    break
+                last_update_time = current_time
+            except Exception as e:
+                try:
+                    self.after(0, lambda msg=str(e): self.log_msg(f"[摄像头] 预览循环异常（已跳过本帧）: {msg}"))
                 except Exception:
                     pass
+                time.sleep(0.05)
 
-            try:
-                self.after(0, _update_video)
-            except Exception:
-                break
-            last_update_time = current_time
             time.sleep(0.01)
 
         if not self._video_stopping:

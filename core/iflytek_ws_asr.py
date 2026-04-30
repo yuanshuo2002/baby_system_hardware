@@ -10,45 +10,22 @@
 from __future__ import annotations
 
 import base64
-import hashlib
-import hmac
 import io
 import json
 import os
 import ssl
 import threading
 import time
-from datetime import datetime
-from time import mktime
 from typing import Any, Callable
-from urllib.parse import urlencode
-from wsgiref.handlers import format_date_time
 
 import numpy as np
-import soundfile as sf
 import websocket
 
-
-def build_ws_auth_url(host: str, path: str, api_key: str, api_secret: str) -> str:
-
-    now = datetime.now()
-    date = format_date_time(mktime(now.timetuple()))
-    signature_origin = f"host: {host}\n"
-    signature_origin += f"date: {date}\n"
-    signature_origin += f"GET {path} HTTP/1.1"
-    signature_sha = hmac.new(
-        api_secret.encode("utf-8"),
-        signature_origin.encode("utf-8"),
-        digestmod=hashlib.sha256,
-    ).digest()
-    signature = base64.b64encode(signature_sha).decode("utf-8")
-    authorization_origin = (
-        f'api_key="{api_key}", algorithm="hmac-sha256", '
-        f'headers="host date request-line", signature="{signature}"'
-    )
-    authorization = base64.b64encode(authorization_origin.encode("utf-8")).decode("utf-8")
-    ws_url_base = f"wss://{host}{path}"
-    return ws_url_base + "?" + urlencode({"authorization": authorization, "date": date, "host": host})
+from core.iflytek_ws_auth import (
+    build_ws_auth_url,
+    build_ws_auth_url_and_date,
+    iflytek_ws_handshake_headers,
+)
 
 
 def _float_mono_to_pcm16(mono_f32: np.ndarray, sample_rate: int, target_sample_rate: int = 16000) -> bytes:
@@ -65,6 +42,12 @@ def _float_mono_to_pcm16(mono_f32: np.ndarray, sample_rate: int, target_sample_r
 
 
 def wav_bytes_to_pcm16(wav_bytes: bytes, target_sample_rate: int = 16000) -> tuple[bytes, int]:
+    try:
+        import soundfile as sf
+    except ImportError as e:
+        raise ImportError(
+            "读取 WAV 需要 soundfile 库，请执行: pip install soundfile（参见 requirements.txt）"
+        ) from e
     with io.BytesIO(wav_bytes) as buf:
         data, sr = sf.read(buf, dtype="float32", always_2d=True)
         mono = data.mean(axis=1)
@@ -89,6 +72,12 @@ def _read_iflytek_credentials(iflytek_cfg: dict[str, Any]) -> tuple[str, str, st
     api_key = os.getenv(iflytek_cfg.get("api_key_env", "IFLYTEK_API_KEY"), "")
     api_secret = os.getenv(iflytek_cfg.get("api_secret_env", "IFLYTEK_API_SECRET"), "")
     return app_id, api_key, api_secret
+
+
+def iflytek_ws_credentials_ready(config: dict[str, Any]) -> bool:
+    """讯飞 WS 听写所需三要素是否齐备（未配置则跳过 WS，避免每次都抛错再兜底）。"""
+    app_id, api_key, api_secret = _read_iflytek_credentials(config.get("iflytek") or {})
+    return bool((app_id or "").strip() and (api_key or "").strip() and (api_secret or "").strip())
 
 
 def transcribe_pcm16_via_websocket(
@@ -196,12 +185,13 @@ def transcribe_pcm16_via_websocket(
 
         threading.Thread(target=run, daemon=True).start()
 
-    ws_url = build_ws_auth_url(host, path, api_key, api_secret)
+    ws_url, http_date = build_ws_auth_url_and_date(host, path, api_key, api_secret)
     if log_fn:
         log_fn(f"[讯飞WS-ASR] 连接 host={host} path={path} domain={domain} accent={accent}")
 
     ws_app = websocket.WebSocketApp(
         ws_url,
+        header=iflytek_ws_handshake_headers(http_date),
         on_message=on_message,
         on_error=on_error,
         on_close=on_close,
