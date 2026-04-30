@@ -14,6 +14,7 @@ python-vlc>=3.0.0
 pvporcupine>=3.0.0
 torch>=2.0.0
 pygame>=2.5.0
+pyttsx3>=2.90
 
 # 语音处理
 silero-vad>=5.1

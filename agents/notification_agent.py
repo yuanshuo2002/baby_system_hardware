@@ -76,9 +76,24 @@ class NotificationAgent:
                 "type": type_param
             }
 
-            response = requests.get(self.wechat_api_url, params=params, timeout=30)
+            response = requests.get(self.wechat_api_url, params=params, timeout=5)
 
             if response.status_code == 200:
+                try:
+                    response_data = response.json()
+                except ValueError:
+                    response_data = {}
+
+                result = response_data.get("result", {}) if isinstance(response_data, dict) else {}
+                if isinstance(result, dict) and result.get("errcode") == 45015:
+                    self.log("⚠️ 微信公众号推送未送达: 用户订阅超时或已取消订阅")
+                    self.log(f"   推送内容: {message}")
+                    return
+
+                if isinstance(response_data, dict) and response_data.get("success") is False:
+                    self.log(f"❌ 微信公众号推送失败: {response.text}")
+                    return
+
                 self.log("✅ 微信公众号推送成功")
                 self.log(f"   消息类型: {type_param}")
                 self.log(f"   推送内容: {message}")

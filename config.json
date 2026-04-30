@@ -4,8 +4,9 @@
     "sample_rate": 16000,
     "vad_enabled": true,
     "vad_speech_threshold": 0.003,
-    "vad_silence_duration": 2.0,
+    "vad_silence_duration": 1.2,
     "max_recording_duration": 6,
+    "wake_max_recording_duration": 5,
     "tts_enabled": true,
     "wake_response": "我在，请讲"
   },
@@ -30,6 +31,14 @@
     "api_key_env": "IFLYTEK_API_KEY",
     "api_secret_env": "IFLYTEK_API_SECRET",
     "speach_type": "mandarin",
+    "websocket_asr_enabled": true,
+    "websocket_fallback_http": false,
+    "websocket_timeout_sec": 25,
+    "vad_eos_ms": 3000,
+    "iat_ws_host": "ws-api.xfyun.cn",
+    "iat_ws_path": "/v2/iat",
+    "iat_domain": "iat",
+    "iat_language": "zh_cn",
     "dialect_map": {
       "mandarin": "mandarin",
       "sichuan": "sichuan",
@@ -41,10 +50,15 @@
     "manifest_path": "music_manifest.json",
     "local_root": "music",
     "default_scene": "sleep",
+    "unified_with_voice_assistant": true,
     "require_wake_word": true,
+    "use_porcupine_wake": false,
+    "continuous_listen_gap_sec": 0.25,
     "auto_start_voice_control": true,
     "normal_volume": 70,
-    "recognition_volume": 20
+    "recognition_volume": 20,
+    "fallback_to_llm_chat": true,
+    "llm_chat_min_text_len": 2
   },
   "cloud_music": {
     "enabled": true,
@@ -56,9 +70,22 @@
     "timeout": 8,
     "scene_param": "scene",
     "index_param": "index",
-    "expected_url_fields": ["url", "music_url", "audio_url", "stream_url"],
-    "expected_page_fields": ["page_url", "open_url", "link"],
-    "expected_list_fields": ["items", "songs", "data"]
+    "expected_url_fields": [
+      "url",
+      "music_url",
+      "audio_url",
+      "stream_url"
+    ],
+    "expected_page_fields": [
+      "page_url",
+      "open_url",
+      "link"
+    ],
+    "expected_list_fields": [
+      "items",
+      "songs",
+      "data"
+    ]
   },
   "vision_api": {
     "action_api_url": "http://223.247.96.246:30006/api/vlm/request_vl_url_multi",
@@ -138,11 +165,29 @@
         "system_prompt": "你是一位温暖的父亲，正在通过智能助手与宝宝对话。你关心宝宝的成长和安全，用稳重而温暖的语气与宝宝交流。当宝宝哭闹时，你会耐心地安抚；当宝宝有进步时，你会用鼓励的语气表扬；当宝宝有危险时，你会用严肃但充满关爱的语气提醒。你的语气稳重、可靠、充满父爱。"
       }
     ],
-    "switch_commands": ["切换到", "换成", "换到"],
+    "switch_commands": [
+      "切换到",
+      "换成",
+      "换到"
+    ],
     "identity_keywords": {
-      "nanny": ["保姆", "nanny", "智能保姆"],
-      "mother": ["母亲", "妈妈", "妈咪", "mom"],
-      "father": ["父亲", "爸爸", "爹地", "dad"]
+      "nanny": [
+        "保姆",
+        "nanny",
+        "智能保姆"
+      ],
+      "mother": [
+        "母亲",
+        "妈妈",
+        "妈咪",
+        "mom"
+      ],
+      "father": [
+        "父亲",
+        "爸爸",
+        "爹地",
+        "dad"
+      ]
     }
   }
 }

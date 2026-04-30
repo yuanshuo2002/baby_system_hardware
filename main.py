@@ -4,7 +4,7 @@ import asyncio
 import time
 import os
 import json
-import subprocess
+from pathlib import Path
 import sys
 import requests
 
@@ -52,8 +52,10 @@ class BabyAgentSystem:
 
         self.notification_agent = NotificationAgent(self.redis_client, ui_app.log_msg)
         self.orchestrator = LangGraphOrchestrator(self.redis_client, ui_app.log_msg)
-        self.music_voice_process = None
+        self.music_voice_thread = None
+        self._music_voice_stop = None
         self._direct_music_controller = None
+        self.music_use_porcupine_wake = bool(self.config.get("music", {}).get("use_porcupine_wake", True))
 
         # 初始化视觉API客户端
         self.vision_api_client = VisionAPIClient(
@@ -116,10 +118,25 @@ class BabyAgentSystem:
             self.radar_data_client.start()
         elif not self.radar_enabled:
             self.ui_app.log_msg("毫米波雷达数据获取已在配置中关闭")
-        if self._should_auto_start_music_voice_control():
+        if self.music_unifies_voice_assistant():
+            self.ui_app.log_msg(
+                "[语音一体化] 已合并音乐点播与助手：点播/闲聊请通过「▶ 开始监控」麦克风；待机免唤醒请设 music.require_wake_word=false。"
+            )
+        elif self._should_auto_start_music_voice_control():
             self.start_music_voice_control()
 
+    def music_unifies_voice_assistant(self) -> bool:
+        """是否与「开始监控」语音助手共用同一路麦克风，不并行启动 Porcupine/连续听写音乐线程。"""
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            return bool(cfg.get("music", {}).get("unified_with_voice_assistant", True))
+        except Exception:
+            return True
+
     def _should_auto_start_music_voice_control(self) -> bool:
+        if self.music_unifies_voice_assistant():
+            return False
         try:
             with open(self.config_path, "r", encoding="utf-8") as f:
                 config = json.load(f)
@@ -128,9 +145,16 @@ class BabyAgentSystem:
             self.ui_app.log_msg(f"读取音乐语音自动启动配置失败，默认自动启动: {e}")
             return True
 
+    def _notify_ui_identity_from_verbal_voice(self, identity_id: str):
+        """语音里切换身份时，反向同步界面按钮。"""
+        try:
+            self.ui_app.after(0, lambda i=identity_id: self.ui_app.reflect_identity_choice_from_voice(i))
+        except Exception:
+            pass
+
     def start_voice_assistant(self):
         try:
-            if self.is_music_voice_control_running():
+            if self.is_music_voice_control_running() and not self.music_unifies_voice_assistant():
                 self.ui_app.log_msg("音乐语音控制正在高优先级监听，跳过普通语音助手以避免麦克风冲突")
                 return
 
@@ -138,12 +162,18 @@ class BabyAgentSystem:
             import os
             self.ui_app.log_msg(f"[DEBUG] 加载配置文件: {self.config_path}")
             self.ui_app.log_msg(f"[DEBUG] 配置文件存在: {os.path.exists(self.config_path)}")
-            
+
             self.voice_assistant = IntegratedVoiceAssistant(
                 config_path=self.config_path,
                 log_callback=self.ui_app.log_msg,
                 status_callback=self.ui_app.update_status_ui,
                 command_callback=self.handle_direct_music_command,
+                identity_resolver=lambda: getattr(self.ui_app, "current_identity", None),
+                music_duck_hooks=(
+                    self.voice_agent.duck_scene_audio_for_recognition,
+                    self.voice_agent.restore_scene_audio_after_recognition,
+                ),
+                identity_switch_notify=lambda i: self._notify_ui_identity_from_verbal_voice(i),
             )
             self.ui_app.log_msg("语音系统初始化完成，开始测试服务连接...")
 
@@ -168,20 +198,16 @@ class BabyAgentSystem:
                 self.radar_data_client.start()
                 self.ui_app.log_msg("✅ 毫米波雷达数据获取已启动")
 
+            ui_id = self.ui_app.current_identity
+            if ui_id not in self.voice_assistant.identities:
+                ui_id = self.voice_assistant.current_identity_id
+            if ui_id != self.voice_assistant.current_identity_id:
+                self.voice_assistant.switch_identity(ui_id)
+
             identity_info = self.voice_assistant.get_current_identity()
             self.ui_app.log_msg(f"✅ 语音助手启动成功，当前身份: {identity_info['name']}，等待唤醒词：{self.voice_assistant.voice_config['wake_word']}")
 
             self.voice_agent.tts_provider = self.voice_assistant
-
-            default_identity_id = identity_info['id']
-            if self.ui_app.current_identity != default_identity_id:
-                self.ui_app.log_msg(f"[INIT] 正在切换到默认身份：{identity_info['name']}")
-                self.ui_app.current_identity = default_identity_id
-                for id, btn in self.ui_app.identity_buttons.items():
-                    if id == default_identity_id:
-                        btn.configure(fg_color=PRIMARY_COLOR, text_color=MAIN_TEXT, border_width=1)
-                    else:
-                        btn.configure(fg_color="transparent", text_color=SECONDARY_TEXT, border_width=1)
 
         except Exception as e:
             self.ui_app.log_msg(f"❌ 语音助手启动失败: {e}")
@@ -229,7 +255,8 @@ class BabyAgentSystem:
             return self._direct_music_controller
 
         project_root = os.path.dirname(os.path.abspath(__file__))
-        from pathlib import Path
+        from pathlib import Path as _Path
+
         from scripts.human_voice_command import (
             CloudMusicClient,
             MusicManifest,
@@ -238,10 +265,10 @@ class BabyAgentSystem:
             load_json,
         )
 
-        config = load_json(Path(self.config_path))
+        config = load_json(_Path(self.config_path))
         music_cfg = config.get("music", {})
-        manifest_path = Path(project_root) / music_cfg.get("manifest_path", "music_manifest.json")
-        local_root = Path(project_root) / music_cfg.get("local_root", "music")
+        manifest_path = _Path(project_root) / music_cfg.get("manifest_path", "music_manifest.json")
+        local_root = _Path(project_root) / music_cfg.get("local_root", "music")
         cloud_client = CloudMusicClient(config)
         manifest = MusicManifest(manifest_path, local_root=local_root, cloud_client=cloud_client)
         player = VLCMusicPlayer(
@@ -257,68 +284,94 @@ class BabyAgentSystem:
         return self._direct_music_controller
 
     def handle_direct_music_command(self, text: str):
-        from scripts.human_voice_command import parse_music_command, scene_label
+        from scripts.human_voice_command import parse_music_command
 
         command = (text or "").strip()
         if not command:
             return None
 
-        music_system = self._get_direct_music_controller()
-        parsed_command = parse_music_command(command, music_system.default_scene)
-        action = parsed_command.get("action")
-        scene = parsed_command.get("scene", music_system.default_scene)
-        index = parsed_command.get("index")
+        default_scene = self.config.get("music", {}).get("default_scene", "sleep")
+        parsed_command = parse_music_command(command, default_scene)
 
-        if action == "unknown":
+        if parsed_command.get("action") == "unknown":
             return None
-
-        self.ui_app.log_msg(f"[音乐直控] 识别到音乐指令: {command}")
-
-        if action == "tell_story":
+        if parsed_command.get("action") == "tell_story":
             return self._tell_reviewed_story(command)
+        return self.handle_direct_music_parsed(parsed_command)
+
+    def handle_direct_music_parsed(self, parsed_command: dict):
+        """被动情景音乐优先切歌；仅云端/VLC 等主动播放时挂起情景 pygame。"""
+        from scripts.human_voice_command import scene_label
+
+        action = parsed_command.get("action")
+        scene = parsed_command.get("scene", self.config.get("music", {}).get("default_scene", "sleep"))
+        index = parsed_command.get("index")
+        va = self.voice_agent
+
+        self.ui_app.log_msg(f"[音乐直控] action={action} scene={scene}")
+
+        def _music_system():
+            return self._get_direct_music_controller()
+
         if action == "stop":
-            self.voice_agent.stop_scene_audio()
-            self.voice_agent.release_scene_audio_priority()
-            music_system.player.stop()
+            va.release_scene_audio_priority()
+            va.stop_scene_audio()
+            if self._direct_music_controller is not None:
+                self._direct_music_controller.player.stop()
             return "已停止播放音乐"
+
         if action == "pause":
-            self.voice_agent.suspend_scene_audio_for_active()
-            music_system.pause()
-            return "已暂停音乐"
+            if va.scene_audio_suspended_by_active and self._direct_music_controller:
+                self._direct_music_controller.pause()
+                return "已暂停音乐"
+            ok, msg = va.control_passive_music("pause")
+            return msg if ok else (msg or "暂停失败")
+
         if action == "resume":
-            self.voice_agent.suspend_scene_audio_for_active()
-            music_system.resume()
-            return "继续播放音乐"
+            if va.scene_audio_suspended_by_active and self._direct_music_controller:
+                self._direct_music_controller.resume()
+                return "继续播放音乐"
+            ok, msg = va.control_passive_music("resume")
+            return msg if ok else (msg or "继续播放失败")
+
         if action == "next":
-            self.voice_agent.suspend_scene_audio_for_active()
-            return "已切换下一首" if music_system.next_track() else "没有找到可播放的下一首音乐"
+            if va.scene_audio_suspended_by_active and self._direct_music_controller:
+                return "已切换下一首" if _music_system().next_track() else "没有找到可播放的下一首音乐"
+            ok, msg = va.control_passive_music("next")
+            return msg if ok else (msg or "下一首失败")
+
         if action == "previous":
-            self.voice_agent.suspend_scene_audio_for_active()
-            return "已切换上一首" if music_system.previous_track() else "没有找到可播放的上一首音乐"
+            if va.scene_audio_suspended_by_active and self._direct_music_controller:
+                return "已切换上一首" if _music_system().previous_track() else "没有找到可播放的上一首音乐"
+            ok, msg = va.control_passive_music("previous")
+            return msg if ok else (msg or "上一首失败")
+
         if action == "open_cloud":
-            return "已打开云端音乐页面" if music_system.open_cloud_scene(scene, index) else "没有找到可打开的云端音乐页面"
+            return "已打开云端音乐页面" if _music_system().open_cloud_scene(scene, index) else "没有找到可打开的云端音乐页面"
+
         if action == "play_cloud":
-            self.voice_agent.suspend_scene_audio_for_active()
-            return f"正在播放云端{scene_label(scene)}" if music_system.play_cloud_scene(scene, index) else "云端音乐暂时不可播放"
+            va.suspend_scene_audio_for_active()
+            return f"正在播放云端{scene_label(scene)}" if _music_system().play_cloud_scene(scene, index) else "云端音乐暂时不可播放"
+
         if action == "download_cloud":
-            return f"已下载云端{scene_label(scene)}" if music_system.download_cloud_scene(scene, index) else "云端音乐下载失败"
+            return f"已下载云端{scene_label(scene)}" if _music_system().download_cloud_scene(scene, index) else "云端音乐下载失败"
+
         if action == "upload_cloud":
-            return "已上传当前本地音乐" if music_system.upload_current_music() else "当前没有可上传的本地音乐"
+            return "已上传当前本地音乐" if _music_system().upload_current_music() else "当前没有可上传的本地音乐"
+
         if action == "play_scene":
-            self.voice_agent.suspend_scene_audio_for_active()
-            if music_system.play_scene(scene, index):
-                return f"正在播放{scene_label(music_system.current_scene)}"
-            self.voice_agent.release_scene_audio_priority()
-            return "没有找到可播放的本地音乐，请先导入音乐文件"
+            ok, msg = va.play_passive_scene(scene, index)
+            return msg
 
         return None
 
     async def _tell_reviewed_story(self, command: str):
-        from pathlib import Path
+        from pathlib import Path as _Path
+
         from scripts.human_voice_command import generate_safe_baby_story, load_json
 
         self.ui_app.log_msg("[故事生成] 正在生成婴幼儿安全故事并进行二次审核...")
-        config_path = Path(os.path.dirname(os.path.abspath(__file__))) / "config.json"
+        config_path = _Path(os.path.dirname(os.path.abspath(__file__))) / "config.json"
         config = load_json(config_path)
         story = await asyncio.to_thread(
             generate_safe_baby_story,
@@ -349,82 +402,169 @@ class BabyAgentSystem:
             self.voice_agent.tts_provider = None
 
     def is_music_voice_control_running(self) -> bool:
-        return self.music_voice_process is not None and self.music_voice_process.poll() is None
+        return self.music_voice_thread is not None and self.music_voice_thread.is_alive()
+
+    def set_music_use_porcupine_wake(self, enabled: bool, persist: bool = True) -> None:
+        """是否使用 Porcupine 做音乐监听唤醒：关则用连续麦克风听写(ASR)。"""
+
+        self.music_use_porcupine_wake = bool(enabled)
+        self.config.setdefault("music", {})["use_porcupine_wake"] = self.music_use_porcupine_wake
+        if persist:
+            try:
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                cfg.setdefault("music", {})["use_porcupine_wake"] = self.music_use_porcupine_wake
+                with open(self.config_path, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=2)
+                    f.write("\n")
+            except Exception as e:
+                self.ui_app.log_msg(f"保存 music.use_porcupine_wake 失败: {e}")
+
+    def restart_music_voice_if_running_after_mode_change(self) -> None:
+        """切换 Porcupine/连续听写后，若在运行则先停再起，使新模式生效。"""
+        if not self.is_music_voice_control_running():
+            return
+        self.stop_music_voice_control()
+        self.ui_app.after(650, lambda: self.start_music_voice_control())
+
+    def _on_music_voice_command(self, parsed: dict, raw_command: str):
+        from pathlib import Path as _Path
+
+        from scripts.human_voice_command import generate_safe_baby_story, load_json, speak_text_with_tts
+
+        action = parsed.get("action")
+        cfg = load_json(_Path(self.config_path))
+
+        if action == "tell_story":
+            self.ui_app.log_msg("[音乐语音] 正在生成婴幼儿安全故事...")
+            story = generate_safe_baby_story(cfg, raw_command or "", self.ui_app.log_msg)
+            speak_text_with_tts(cfg, story, self.ui_app.log_msg)
+            return
+
+        if action == "unknown" and bool(cfg.get("music", {}).get("fallback_to_llm_chat", True)):
+            utter = (raw_command or "").strip()
+            music_cfg = cfg.get("music", {})
+            min_len = int(music_cfg.get("llm_chat_min_text_len", 2))
+            if len(utter) >= min_len:
+                self.ui_app.log_msg(f"[音乐语音→聊天] {utter}")
+                from core.music_thread_llm_chat import run_sync_llm_chat_reply
+
+                run_sync_llm_chat_reply(
+                    cfg,
+                    utter,
+                    self.ui_app.log_msg,
+                    min_len=min_len,
+                    identity_id=getattr(self.ui_app, "current_identity", None),
+                )
+            else:
+                self.ui_app.log_msg("[音乐语音] 未识别的指令且话术过短，已忽略（可说完整聊天或播放控制句）")
+            return
+
+        msg = self.handle_direct_music_parsed(parsed)
+        if msg:
+            self.ui_app.log_msg(f"[音乐指令] {msg}")
 
     def start_music_voice_control(self):
-        """由主程序托管音乐语音控制脚本，避免用户额外打开终端。"""
+        """在主进程线程中运行 Porcupine 唤醒 + ASR，与 VoiceAgent 情景音乐同一进程。"""
+        if self.music_unifies_voice_assistant():
+            self.ui_app.log_msg(
+                "[音乐语音] 已与「开始监控」整包助手合并：点播/闲聊使用同一麦克风与讯飞听写链路；"
+                "唤醒对话内先说唤醒词再问即可；待机免唤醒点播请把 config.json 里 music.require_wake_word 设为 false。"
+            )
+            try:
+                if hasattr(self.ui_app, "music_voice_btn"):
+                    self.ui_app.after(
+                        0,
+                        lambda: self.ui_app.music_voice_btn.configure(
+                            text="🔗 点播已并入助手",
+                            fg_color=ACCENT_COLOR,
+                            hover_color="#FFEB85",
+                        ),
+                    )
+            except Exception:
+                pass
+            return
+
         if self.is_music_voice_control_running():
             self.ui_app.log_msg("音乐语音控制已在运行")
             return
 
-        project_root = os.path.dirname(os.path.abspath(__file__))
-        script_path = os.path.join(project_root, "scripts", "human_voice_command.py")
-        if not os.path.exists(script_path):
-            self.ui_app.log_msg(f"❌ 音乐语音控制脚本不存在: {script_path}")
-            return
+        from scripts.human_voice_command import run_music_voice_listener
 
-        try:
-            env = os.environ.copy()
-            env.setdefault("PYTHONIOENCODING", "utf-8")
-            self.music_voice_process = subprocess.Popen(
-                [sys.executable, script_path],
-                cwd=project_root,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                env=env,
-            )
-            threading.Thread(
-                target=self._read_music_voice_output,
-                daemon=True,
-                name="MusicVoiceOutputThread",
-            ).start()
-            self.ui_app.log_msg("✅ 音乐语音控制已由主程序启动")
+        self._music_voice_stop = threading.Event()
+
+        def runner():
+            try:
+                run_music_voice_listener(
+                    duck_for_recognition=self.voice_agent.duck_scene_audio_for_recognition,
+                    restore_after_recognition=self.voice_agent.restore_scene_audio_after_recognition,
+                    on_command=self._on_music_voice_command,
+                    config_path=Path(self.config_path),
+                    device_index=-1,
+                    stop_event=self._music_voice_stop,
+                    use_porcupine_wake=self.music_use_porcupine_wake,
+                )
+            except Exception as e:
+                self.ui_app.log_msg(f"❌ 音乐语音监听异常退出: {e}")
+
+        self.music_voice_thread = threading.Thread(
+            target=runner,
+            daemon=True,
+            name="MusicVoiceWakeThread",
+        )
+        self.music_voice_thread.start()
+        mode = "Porcupine 唤醒" if self.music_use_porcupine_wake else "连续听写(ASR)，无 Porcupine"
+        self.ui_app.log_msg(f"✅ 音乐语音已启动：{mode}")
+
+        def _tick_btn_started():
             if hasattr(self.ui_app, "music_voice_btn"):
-                self.ui_app.after(0, lambda: self.ui_app.music_voice_btn.configure(text="⏹ 音乐语音", fg_color=PRIMARY_COLOR))
-        except Exception as e:
-            self.music_voice_process = None
-            self.ui_app.log_msg(f"❌ 启动音乐语音控制失败: {e}")
-
-    def _read_music_voice_output(self):
-        process = self.music_voice_process
-        if not process or not process.stdout:
-            return
+                self.ui_app.music_voice_btn.configure(text="⏹ 音乐语音", fg_color=PRIMARY_COLOR)
 
         try:
-            for line in process.stdout:
-                line = line.strip()
-                if line:
-                    self.ui_app.log_msg(f"[音乐语音] {line}")
-        finally:
-            exit_code = process.poll()
-            self.ui_app.log_msg(f"音乐语音控制已退出，退出码: {exit_code}")
-            if self.music_voice_process is process:
-                self.music_voice_process = None
-                if hasattr(self.ui_app, "music_voice_btn"):
-                    self.ui_app.after(0, lambda: self.ui_app.music_voice_btn.configure(text="🎙️ 音乐语音", fg_color=ACCENT_COLOR))
+            self.ui_app.after(0, _tick_btn_started)
+        except Exception:
+            pass
 
     def stop_music_voice_control(self):
-        if not self.is_music_voice_control_running():
-            self.music_voice_process = None
+        """请求停止并让监听线程退出（尽量 join，便于切换模式后立即重启）。"""
+        if self.music_unifies_voice_assistant():
+            self.ui_app.log_msg("[音乐语音] 一体化模式下无主监听线程；恢复按钮文案。")
+            try:
+                if hasattr(self.ui_app, "music_voice_btn"):
+                    self.ui_app.after(
+                        0,
+                        lambda: self.ui_app.music_voice_btn.configure(
+                            text="🎙️ 音乐语音",
+                            fg_color=ACCENT_COLOR,
+                            hover_color="#FFEB85",
+                        ),
+                    )
+            except Exception:
+                pass
+            return
+
+        if self.music_voice_thread is None:
             self.ui_app.log_msg("音乐语音控制未运行")
             return
 
-        try:
-            self.music_voice_process.terminate()
-            self.music_voice_process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.music_voice_process.kill()
-        except Exception as e:
-            self.ui_app.log_msg(f"停止音乐语音控制时出错: {e}")
-        finally:
-            self.music_voice_process = None
-            self.ui_app.log_msg("音乐语音控制已停止")
+        if self._music_voice_stop:
+            self._music_voice_stop.set()
+
+        alive = self.music_voice_thread.is_alive()
+        if alive:
+            self.music_voice_thread.join(timeout=4.0)
+        self.music_voice_thread = None
+        self._music_voice_stop = None
+        self.ui_app.log_msg("音乐语音监听已停止")
+
+        def _tick_btn_idle():
             if hasattr(self.ui_app, "music_voice_btn"):
-                self.ui_app.after(0, lambda: self.ui_app.music_voice_btn.configure(text="🎙️ 音乐语音", fg_color=ACCENT_COLOR))
+                self.ui_app.music_voice_btn.configure(text="🎙️ 音乐语音", fg_color=ACCENT_COLOR)
+
+        try:
+            self.ui_app.after(0, _tick_btn_idle)
+        except Exception:
+            pass
 
     def start(self):
         self.ui_app.log_msg("Baby Agent System: 智能婴儿监护助手 - 所有Agent和Redis客户端已初始化并启动。")

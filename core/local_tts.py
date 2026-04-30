@@ -1,3 +1,4 @@
+import base64
 import platform
 import subprocess
 import threading
@@ -12,8 +13,8 @@ def speak_text_locally(text: str, log_func=None, rate: int = 0, volume: int = 90
     if not text:
         return False
 
-    if platform.system().lower() == "windows":
-        return _speak_windows_sapi(text, log_func, rate=rate, volume=volume)
+    if platform.system().lower() == "windows" and _speak_windows_sapi(text, log_func, rate=rate, volume=volume):
+        return True
 
     try:
         import pyttsx3  # type: ignore
@@ -32,18 +33,25 @@ def speak_text_locally(text: str, log_func=None, rate: int = 0, volume: int = 90
 
 
 def _speak_windows_sapi(text: str, log_func=None, rate: int = 0, volume: int = 90) -> bool:
+    encoded_text = base64.b64encode(text.encode("utf-8")).decode("ascii")
     command = (
         "Add-Type -AssemblyName System.Speech; "
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$voice = $s.GetInstalledVoices() | Where-Object { "
+        "$_.Enabled -and ($_.VoiceInfo.Culture.Name -like 'zh*' -or $_.VoiceInfo.Name -match 'Huihui|Yaoyao|Kangkang|Hanhan') "
+        "} | Select-Object -First 1; "
+        "if ($voice) { $s.SelectVoice($voice.VoiceInfo.Name) }; "
         f"$s.Rate = {int(rate)}; "
         f"$s.Volume = {max(0, min(100, int(volume)))}; "
-        "$s.Speak([Console]::In.ReadToEnd())"
+        "$text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"
+        f"{encoded_text}"
+        "')); "
+        "$s.Speak($text)"
     )
     try:
         with _SPEAK_LOCK:
             result = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", command],
-                input=text,
                 text=True,
                 capture_output=True,
                 timeout=max(8, min(60, len(text) // 3 + 8)),

@@ -80,6 +80,11 @@ class SmartCribApp(ctk.CTk):
         # 初始化 BabyAgentSystem
         self._initialize_system()
 
+        try:
+            self.sync_music_porcupine_switch_from_system()
+        except Exception:
+            pass
+
     def layout_design(self):
         self.scroll_frame = ctk.CTkScrollableFrame(
             self,
@@ -323,6 +328,86 @@ class SmartCribApp(ctk.CTk):
             )
             btn.pack(side="left", padx=2)
             self.identity_buttons[identity_id] = btn
+
+        music_ctl = ctk.CTkFrame(self.voice_identity_frame, fg_color="transparent")
+        music_ctl.pack(fill="x", padx=10, pady=(2, 8))
+
+        self.music_porcupine_switch = ctk.CTkSwitch(
+            music_ctl,
+            text="Porcupine 音乐唤醒",
+            font=("Microsoft YaHei", 10),
+            command=self._on_music_porcupine_switch_toggle,
+        )
+        self.music_porcupine_switch.pack(side="left", padx=(0, 10))
+
+        self.music_voice_btn = ctk.CTkButton(
+            music_ctl,
+            text="🎙️ 音乐语音",
+            command=self.toggle_music_voice_control,
+            font=("Microsoft YaHei", 10, "bold"),
+            fg_color=ACCENT_COLOR,
+            hover_color="#FFEB85",
+            text_color=MAIN_TEXT,
+            width=120,
+            height=30,
+            corner_radius=8,
+        )
+        self.music_voice_btn.pack(side="left", padx=(0, 10))
+
+        ctk.CTkLabel(
+            music_ctl,
+            text="开启：先说唤醒词再下指令（需 PICOVOICE_ACCESS_KEY）。关闭：连续听写，可直接说「下一首」等，无需 Porcupine。",
+            font=("Microsoft YaHei", 9),
+            text_color=SECONDARY_TEXT,
+            wraplength=380,
+            justify="left",
+        ).pack(side="left", fill="x", expand=True)
+
+        ppv_default = True
+        try:
+            cfg_fp = Path(__file__).resolve().parents[1] / "config.json"
+            if cfg_fp.exists():
+                with open(cfg_fp, encoding="utf-8") as cf:
+                    _mc = json.load(cf).get("music", {})
+                ppv_default = bool(_mc.get("use_porcupine_wake", True))
+        except Exception:
+            pass
+        if ppv_default:
+            self.music_porcupine_switch.select()
+        else:
+            self.music_porcupine_switch.deselect()
+
+    def _on_music_porcupine_switch_toggle(self):
+        try:
+            on = bool(self.music_porcupine_switch.get())
+            if hasattr(self, "_system") and self._system is not None:
+                self._system.set_music_use_porcupine_wake(on, persist=True)
+                mode = "Porcupine 唤醒" if on else "连续听写（无 Porcupine）"
+                self.log_msg(f"[音乐监听] 已设为：{mode}，已写入 config.json")
+                self._system.restart_music_voice_if_running_after_mode_change()
+            else:
+                cfg_fp = Path(__file__).resolve().parents[1] / "config.json"
+                if cfg_fp.exists():
+                    with open(cfg_fp, encoding="utf-8") as cf:
+                        cfg = json.load(cf)
+                    cfg.setdefault("music", {})["use_porcupine_wake"] = on
+                    with open(cfg_fp, "w", encoding="utf-8") as wf:
+                        json.dump(cfg, wf, ensure_ascii=False, indent=2)
+                        wf.write("\n")
+                self.log_msg(f"[音乐监听] 下次启动系统将使用：{'Porcupine' if on else '连续听写'}（已写入 config）")
+        except Exception as e:
+            self.log_msg(f"切换 Porcupine 音乐唤醒失败: {e}")
+
+    def sync_music_porcupine_switch_from_system(self):
+        if not getattr(self, "music_porcupine_switch", None) or not hasattr(self, "_system"):
+            return
+        try:
+            if getattr(self._system, "music_use_porcupine_wake", True):
+                self.music_porcupine_switch.select()
+            else:
+                self.music_porcupine_switch.deselect()
+        except Exception:
+            pass
 
     def _setup_baby_state_simulation_block(self):
         """设置婴儿状态模拟按钮区域"""
@@ -709,11 +794,22 @@ class SmartCribApp(ctk.CTk):
                 self._system = BabyAgentSystem(self)
                 self._system_initialized = True
 
+            uni = getattr(self._system, "music_unifies_voice_assistant", lambda: True)()
+            btn_w = getattr(self, "music_voice_btn", None)
+            merged_visual = btn_w is not None and "并入" in str(btn_w.cget("text") or "")
+
             if self._system.is_music_voice_control_running():
                 self._system.stop_music_voice_control()
                 if hasattr(self, "music_voice_btn"):
                     self.music_voice_btn.configure(text="🎙️ 音乐语音", fg_color=ACCENT_COLOR)
+            elif uni and merged_visual:
+                self._system.stop_music_voice_control()
             else:
+                if hasattr(self, "music_porcupine_switch"):
+                    self._system.set_music_use_porcupine_wake(
+                        bool(self.music_porcupine_switch.get()),
+                        persist=True,
+                    )
                 self._system.start_music_voice_control()
                 if self._system.is_music_voice_control_running() and hasattr(self, "music_voice_btn"):
                     self.music_voice_btn.configure(text="⏹ 音乐语音", fg_color=PRIMARY_COLOR)
@@ -722,10 +818,11 @@ class SmartCribApp(ctk.CTk):
 
     def _music_voice_tips_text(self):
         return (
-            "音乐语音功能使用说明\n\n"
-            "1. 主程序启动后会自动进入高优先级唤醒监听。\n"
-            "2. 每次控制音乐前，先说唤醒词：小宝助手。\n"
-            "3. 听到唤醒后，说播放指令会直接进入音乐播放状态：\n"
+            "音乐语音功能说明\n\n"
+            "1. 【推荐】music.unified_with_voice_assistant 为 true 时：点播/闲聊与「▶ 开始监控」共用同一路麦克风与同一条讯飞听写（已配置即走方言等参数），请先开始监控再在唤醒会话内说点播或闲聊，避免双线争麦。\n"
+            "2. 待机若想不说唤醒词就点播/闲聊，请在 config.json 将 music.require_wake_word 设为 false（误触风险增高）。\n"
+            "3. 若关掉一体化（unified false），可同时使用并行「Porcupine/连续听写」音乐线程 — 将再次与助手争用麦克风，不建议。\n\n"
+            "指令示例：\n"
             "   - 播放音乐（默认播放睡眠音乐）\n"
             "   - 播放睡眠第一首\n"
             "   - 播放学习第二首\n"
@@ -743,7 +840,8 @@ class SmartCribApp(ctk.CTk):
             "   - 来点哄睡音乐\n"
             "   - 播放儿歌\n"
             "   - 讲个故事（AI生成后会二次安全审核）\n\n"
-            "播放音乐时也建议先说唤醒词，防止误触发。"
+            "非音乐话术：系统会走大模型简短回复并 TTS 播报（需在 config.json music.fallback_to_llm_chat 开启，且已配置 llm / tts）。\n\n"
+            "勾选 Porcupine 时，可先说唤醒词以降低误触发；关闭连续听写时请勿在嘈杂环境长时间开启。"
         )
 
     def show_music_voice_tips(self, event=None):
@@ -1173,11 +1271,26 @@ class SmartCribApp(ctk.CTk):
         # 开始更新
         update_radar_data()
 
+    def reflect_identity_choice_from_voice(self, identity_id):
+        """由 IntegratedVoiceAssistant 口头切换身份时回调：只更新界面，避免再次 switch_identity。"""
+        identity_names = {
+            "nanny": "智能保姆",
+            "mother": "母亲",
+            "father": "父亲",
+        }
+        self.current_identity = identity_id
+        self.log_msg(f"[语音] 界面已同步为「{identity_names.get(identity_id, identity_id)}」身份")
+        for id, btn in self.identity_buttons.items():
+            if id == identity_id:
+                btn.configure(fg_color=PRIMARY_COLOR, text_color=MAIN_TEXT, border_width=1)
+            else:
+                btn.configure(fg_color="transparent", text_color=SECONDARY_TEXT, border_width=1)
+
     def _switch_identity(self, identity_id):
         identity_names = {
             "nanny": "智能保姆",
             "mother": "母亲",
-            "father": "父亲"
+            "father": "父亲",
         }
         self.current_identity = identity_id
         self.log_msg(f"[UI] 切换到 {identity_names.get(identity_id, identity_id)} 身份")
@@ -1188,7 +1301,7 @@ class SmartCribApp(ctk.CTk):
             else:
                 btn.configure(fg_color="transparent", text_color=SECONDARY_TEXT, border_width=1)
 
-        if hasattr(self, '_system') and self._system.voice_assistant:
+        if hasattr(self, "_system") and self._system.voice_assistant:
             self._system.voice_assistant.switch_identity(identity_id)
             self.log_msg(f"[UI] 语音助手已切换到 {identity_names.get(identity_id)} 身份")
         else:

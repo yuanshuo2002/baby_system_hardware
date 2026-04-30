@@ -21,6 +21,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import webbrowser
 from dataclasses import dataclass
@@ -342,10 +343,12 @@ class PorcupineWakeListener:
         self.recorder.start()
         log(f"等待唤醒词: {self.wake_word}（别名: {'、'.join(self.aliases)}）")
 
-    def listen(self, on_wake: Callable[[], None]) -> None:
+    def listen(self, on_wake: Callable[[], None], stop_event: threading.Event | None = None) -> None:
         self.start()
         try:
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    break
                 pcm = self.recorder.read()
                 keyword_index = self.porcupine.process(pcm)
                 if keyword_index >= 0:
@@ -426,6 +429,7 @@ class CommandRecorder:
 
 class IFlytekASRClient:
     def __init__(self, config: dict[str, Any]):
+        self.full_config = config
         iflytek_cfg = config.get("iflytek", {})
         asr_cfg = config.get("asr", {})
         self.enabled = bool(iflytek_cfg.get("enabled", True))
@@ -437,6 +441,20 @@ class IFlytekASRClient:
         self.timeout = int(asr_cfg.get("timeout", 8))
 
     def transcribe(self, wav_bytes: bytes) -> str:
+        iflytek_cfg = self.full_config.get("iflytek", {})
+        if bool(iflytek_cfg.get("websocket_asr_enabled", False)):
+            try:
+                from core.iflytek_ws_asr import transcribe_wav_bytes_with_config
+
+                txt = transcribe_wav_bytes_with_config(wav_bytes, self.full_config, self.speach_type)
+                txt = (txt or "").strip()
+                if txt:
+                    return txt
+            except Exception as e:
+                log(f"讯飞 WebSocket ASR 失败: {e}")
+            if not bool(iflytek_cfg.get("websocket_fallback_http", True)):
+                return ""
+
         if self.enabled:
             try:
                 return self._transcribe_with_iflypy(wav_bytes)
@@ -782,19 +800,18 @@ class VLCMusicPlayer:
             self.instance = vlc.Instance("--quiet")
             self.player = self.instance.media_player_new()
         except Exception as e:
-            import pygame
-
-            pygame.mixer.init()
+            log(f"VLC后端不可用，将作为 pygame 兜底，首次播放本地文件时再初始化 mixer（避免抢占情景播放器）: {e}")
             self.backend = "pygame"
-            self._pygame = pygame
-            log(f"VLC后端不可用，已切换到pygame本地播放模式: {e}")
+            self._pygame = None
 
         self.current_scene = ""
         self.current_source = ""
         self.normal_volume = int(normal_volume)
         self.recognition_volume = int(recognition_volume)
         self._volume_before_recognition: int | None = None
-        self.set_volume(self.normal_volume)
+        # 避免 pygame 兜底分支在构造函数里就初始化 mixer（与 VoiceAgent 情景音冲突）
+        if self.backend == "vlc":
+            self.set_volume(self.normal_volume)
         log(f"音乐播放器后端: {self.backend_label()}")
 
     def backend_label(self) -> str:
@@ -802,16 +819,27 @@ class VLCMusicPlayer:
             return "pygame.mixer 本地播放兜底"
         return "python-vlc / libVLC"
 
+    def _ensure_pygame_mixer(self):
+        if self._pygame is not None:
+            return self._pygame
+        import pygame
+
+        pygame.mixer.init()
+        self._pygame = pygame
+        return pygame
+
     def get_volume(self) -> int:
         if self.backend == "pygame":
-            return int(self._pygame.mixer.music.get_volume() * 100)
+            pygame = self._ensure_pygame_mixer()
+            return int(pygame.mixer.music.get_volume() * 100)
         volume = self.player.audio_get_volume()
         return self.normal_volume if volume < 0 else int(volume)
 
     def set_volume(self, volume: int) -> None:
         volume = max(0, min(100, int(volume)))
         if self.backend == "pygame":
-            self._pygame.mixer.music.set_volume(volume / 100.0)
+            pygame = self._ensure_pygame_mixer()
+            pygame.mixer.music.set_volume(volume / 100.0)
             return
         self.player.audio_set_volume(volume)
 
@@ -830,12 +858,13 @@ class VLCMusicPlayer:
 
     def play(self, source: str, scene: str) -> None:
         if self.backend == "pygame":
+            pygame = self._ensure_pygame_mixer()
             if source.startswith(("http://", "https://")):
                 log("当前 pygame 兜底模式不支持网络URL播放，请安装 VLC 后端。")
                 return
-            self._pygame.mixer.music.load(source)
+            pygame.mixer.music.load(source)
             self.set_volume(self.normal_volume)
-            self._pygame.mixer.music.play()
+            pygame.mixer.music.play()
             self.current_scene = scene
             self.current_source = source
             log(f"开始播放 {scene_label(scene)}: {source}")
@@ -851,7 +880,8 @@ class VLCMusicPlayer:
 
     def stop(self) -> None:
         if self.backend == "pygame":
-            self._pygame.mixer.music.stop()
+            if self._pygame is not None:
+                self._pygame.mixer.music.stop()
             log("已停止音乐")
             return
         self.player.stop()
@@ -859,7 +889,8 @@ class VLCMusicPlayer:
 
     def pause(self) -> None:
         if self.backend == "pygame":
-            self._pygame.mixer.music.pause()
+            if self._pygame is not None:
+                self._pygame.mixer.music.pause()
             log("已暂停音乐")
             return
         self.player.set_pause(1)
@@ -867,7 +898,8 @@ class VLCMusicPlayer:
 
     def resume(self) -> None:
         if self.backend == "pygame":
-            self._pygame.mixer.music.unpause()
+            if self._pygame is not None:
+                self._pygame.mixer.music.unpause()
             log("继续播放音乐")
             return
         self.player.set_pause(0)
@@ -1092,13 +1124,125 @@ def parse_music_command(command: str, default_scene: str) -> dict[str, Any]:
         return {"action": "previous"}
     if any(k in compact for k in ("继续", "继续播放", "恢复播放", "接着放", "接着播放", "重新播放")):
         return {"action": "resume"}
-    if any(k in compact for k in ("播放", "播音乐", "放音乐", "放歌", "放一首", "来一首", "来首", "来点", "想听", "我要听", "听歌", "听音乐", "听")):
+    if any(k in compact for k in ("播放", "播音乐", "放音乐", "放歌", "放一首", "来一首", "来首", "来点", "想听", "我要听", "听歌", "听音乐")):
         return {"action": "play_scene", "scene": scene, "index": index}
 
     if scene != default_scene or mentions_scene(compact) or index is not None:
         return {"action": "play_scene", "scene": scene, "index": index}
 
     return {"action": "unknown", "raw": command}
+
+
+def run_music_voice_continuous_asr_loop(
+    *,
+    duck_for_recognition: Callable[[], None],
+    restore_after_recognition: Callable[[], None],
+    on_command: Callable[[dict[str, Any], str], None],
+    config_path: Path | None = None,
+    device_index: int = -1,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """
+    不使用 Porcupine：持续用麦克风录一段话 → ASR → 解析音乐指令。
+    适合无 PICOVOICE_ACCESS_KEY 或对比测试。
+    """
+    cfg_path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
+    config = load_json(cfg_path)
+    voice_cfg = config.get("voice", {})
+    music_cfg = config.get("music", {})
+    asr_client = IFlytekASRClient(config)
+    recorder = CommandRecorder(
+        device_index=device_index,
+        sample_rate=int(voice_cfg.get("sample_rate", 16000)),
+        max_seconds=float(voice_cfg.get("max_recording_duration", 6)),
+        silence_seconds=float(voice_cfg.get("vad_silence_duration", 1.5)),
+        speech_threshold=float(voice_cfg.get("vad_speech_threshold", 0.003)),
+    )
+    default_scene = music_cfg.get("default_scene", "sleep")
+    gap = float(music_cfg.get("continuous_listen_gap_sec", 0.25))
+    gap = max(0.05, min(2.0, gap))
+
+    log("连续听写模式：无需先说唤醒词，说出音乐指令即可（按配置截断静音结束一段）")
+
+    while stop_event is None or not stop_event.is_set():
+        duck_for_recognition()
+        try:
+            wav_bytes = recorder.record_wav_bytes()
+            if not wav_bytes:
+                time.sleep(gap)
+                continue
+            command = asr_client.transcribe(wav_bytes)
+            log(f"识别结果: {command or '(空)'}")
+            if not command or not command.strip():
+                continue
+            parsed = parse_music_command(command, default_scene)
+            on_command(parsed, command)
+        except Exception as e:
+            log(f"连续听写异常: {e}")
+        finally:
+            restore_after_recognition()
+            time.sleep(gap)
+
+
+def run_music_voice_listener(
+    *,
+    duck_for_recognition: Callable[[], None],
+    restore_after_recognition: Callable[[], None],
+    on_command: Callable[[dict[str, Any], str], None],
+    config_path: Path | None = None,
+    device_index: int = -1,
+    stop_event: threading.Event | None = None,
+    use_porcupine_wake: bool = True,
+) -> None:
+    """
+    在主进程内运行音乐语音：`use_porcupine_wake=True` 时为 Porcupine 唤醒后再录指令，
+    False 时为连续麦克风听写（仅用 ASR，无需 Picovoice AccessKey）。
+    """
+    if not use_porcupine_wake:
+        run_music_voice_continuous_asr_loop(
+            duck_for_recognition=duck_for_recognition,
+            restore_after_recognition=restore_after_recognition,
+            on_command=on_command,
+            config_path=config_path,
+            device_index=device_index,
+            stop_event=stop_event,
+        )
+        return
+
+    cfg_path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
+    config = load_json(cfg_path)
+    voice_cfg = config.get("voice", {})
+    music_cfg = config.get("music", {})
+    asr_client = IFlytekASRClient(config)
+    recorder = CommandRecorder(
+        device_index=device_index,
+        sample_rate=int(voice_cfg.get("sample_rate", 16000)),
+        max_seconds=float(voice_cfg.get("max_recording_duration", 6)),
+        silence_seconds=float(voice_cfg.get("vad_silence_duration", 1.5)),
+        speech_threshold=float(voice_cfg.get("vad_speech_threshold", 0.003)),
+    )
+    wake_config = load_wake_config(config)
+    default_scene = music_cfg.get("default_scene", "sleep")
+
+    def on_wake() -> None:
+        duck_for_recognition()
+        try:
+            log("请说音乐指令或闲聊…")
+            wav_bytes = recorder.record_wav_bytes()
+            if not wav_bytes:
+                log("未检测到有效语音")
+                return
+            command = asr_client.transcribe(wav_bytes)
+            log(f"识别结果: {command or '(空)'}")
+            if not command:
+                return
+            parsed = parse_music_command(command, default_scene)
+            on_command(parsed, command)
+        finally:
+            restore_after_recognition()
+
+    listener = PorcupineWakeListener(wake_config, device_index=device_index)
+    listener.listen(on_wake, stop_event=stop_event)
 
 
 def main() -> None:
@@ -1139,7 +1283,7 @@ def main() -> None:
     def on_wake() -> None:
         player.duck_for_recognition()
         try:
-            log("请说音乐指令...")
+            log("请说音乐指令或闲聊…")
             wav_bytes = recorder.record_wav_bytes()
             if not wav_bytes:
                 log("未检测到有效语音")

@@ -36,7 +36,6 @@ CATEGORY_TO_STATE_ID = {
 }
 
 VISION_EVENT_SOURCES = {"vision_api", "camera_action_api"}
-VISION_AUDIO_STATES = {"side_tummy_sleep", "crying", "danger_action"}
 DEFAULT_DEBOUNCE_SECONDS = 15.0
 STATE_DEBOUNCE_SECONDS = {
     "deep_sleep": 60.0,
@@ -143,9 +142,6 @@ class LangGraphOrchestrator:
         if not audio_config:
             return {**state, "should_audio": False}
 
-        if source in VISION_EVENT_SOURCES and state_id not in VISION_AUDIO_STATES:
-            return {**state, "should_audio": False}
-
         audio_type = audio_config.get("type", "tts")
         if audio_type == "tts":
             fallback_text = audio_config.get("text", audio_config.get("fallback_tts", ""))
@@ -184,6 +180,10 @@ class LangGraphOrchestrator:
             return state
 
         state_id = state.get("state_id", "")
+        source = state.get("source", "unknown")
+        if source == "ui_simulation":
+            return {**state, "should_notify": False}
+
         notification_config = BabyStateConfig.get_notification_config(state_id)
         if not notification_config or not notification_config.get("enabled", False):
             return {**state, "should_notify": False}
