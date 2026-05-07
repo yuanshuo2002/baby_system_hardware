@@ -50,8 +50,14 @@
   "music": {
     "manifest_path": "music_manifest.json",
     "local_root": "music",
+    "unified_playlist_scene_order": [
+      "learn",
+      "play",
+      "sleep"
+    ],
     "default_scene": "sleep",
     "unified_with_voice_assistant": true,
+    "unified_standby_continuous_listen": true,
     "require_wake_word": true,
     "use_porcupine_wake": false,
     "continuous_listen_gap_sec": 0.25,
@@ -107,7 +113,7 @@
     "stream": true,
     "speed": 0.9,
     "timeout": 8,
-    "local_fallback_enabled": false,
+    "local_fallback_enabled": true,
     "parallel_requests": 3,
     "min_text_length": 5
   },

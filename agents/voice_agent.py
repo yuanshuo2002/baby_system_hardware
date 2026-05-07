@@ -316,7 +316,12 @@ class IntegratedVoiceAssistant:
                     "提示：已开启 iflytek.websocket_asr_enabled，但未检测到 IFLYTEK_APP_ID / API_KEY / API_SECRET；"
                     "将直接使用 asr.api_url 的 HTTP 识别。若仅用 HTTP，可将 websocket_asr_enabled 设为 false。"
                 )
-        self.tts_api_url = self.tts_config["api_url"]
+            else:
+                self.log(
+                    "讯飞方言听写(WebSocket)：仅在每次识别时建立连接并上传「当前这一段」音频，说完即关闭，"
+                    "空闲时不会对科大讯飞维持后台长连接；麦克风由本助手独占缓冲，不会并行第二路讯飞会话。"
+                )
+        self.tts_api_url = (os.getenv("BABY_TTS_API_URL", "") or "").strip() or self.tts_config["api_url"]
         self.target_voice = self.tts_config["voice"]
         self.local_tts_fallback_enabled = bool(self.tts_config.get("local_fallback_enabled", False))
 
@@ -386,6 +391,8 @@ class IntegratedVoiceAssistant:
         music_cfg = self.config.get("music", {})
         self.music_unified_assistant = bool(music_cfg.get("unified_with_voice_assistant", True))
         self.music_require_wake = bool(music_cfg.get("require_wake_word", True))
+        # 与「开始监控」合并时：待机是否循环分段聆听（每段一次讯飞 WS/HTTP）；true 可避免「仅唤醒词」待机时的感知延迟
+        self.music_unified_standby_continuous = bool(music_cfg.get("unified_standby_continuous_listen", True))
         self.music_default_scene = music_cfg.get("default_scene", "sleep")
         g = float(music_cfg.get("continuous_listen_gap_sec", 0.25))
         self.music_unified_listen_gap_sec = max(0.05, min(2.0, g))
@@ -1137,12 +1144,24 @@ class IntegratedVoiceAssistant:
                 "response_format": self.tts_config.get("response_format", "wav"),
                 "sample_rate": int(self.tts_config.get("sample_rate", 24000)),
             }
-            # 减少TTS请求超时时间，从8秒减少到3秒
-            timeout = aiohttp.ClientTimeout(total=self.tts_config.get("timeout", 3))
+            timeout_sec = float(self.tts_config.get("timeout", 8))
+            timeout = aiohttp.ClientTimeout(total=max(3.0, timeout_sec))
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(self.tts_api_url, json=payload) as resp:
+                    body = await resp.read()
                     if resp.status == 200:
-                        return await resp.read()
+                        if len(body) < 64:
+                            snippet = body.decode("utf-8", errors="replace")[:400]
+                            self.log(
+                                f"⚠️ TTS接口HTTP 200但响应体过小({len(body)}字节)，可能非wav而是错误信息: {snippet!r}"
+                            )
+                            return None
+                        return body
+                    snippet = body.decode("utf-8", errors="replace")[:400]
+                    self.log(
+                        f"⚠️ TTS接口失败 HTTP {resp.status} url={self.tts_api_url} "
+                        f"文本前20字={text[:20]!r}… 响应片段={snippet!r}"
+                    )
                     return None
 
         # 对于唤醒词回复，减少重试次数，加快响应速度
@@ -1160,12 +1179,17 @@ class IntegratedVoiceAssistant:
                     await asyncio.sleep(retry_delay)
                     retry_delay *= 2
             except Exception as e:
+                self.log(f"⚠️ TTS请求异常(第{attempt + 1}次): {e}")
                 # 只在非唤醒词回复时进行重试
                 if attempt < max_retries - 1 and text != self.voice_config.get("wake_response", "我在，请讲"):
                     await asyncio.sleep(retry_delay)
                     retry_delay *= 2
 
         if not audio:
+            self.log(
+                "⚠️ TTS多次重试后仍无音频；请检查 config.json 中 tts.api_url 服务是否可用，"
+                "或开启 tts.local_fallback_enabled 使用系统语音兜底。"
+            )
             return None
 
         if allow_disk_cache:
@@ -1585,9 +1609,9 @@ class IntegratedVoiceAssistant:
 
                 else:
                     self._refresh_identity_from_ui()
-                    if (
-                        self.music_unified_assistant
-                        and not self.music_require_wake
+                    # 合并助手时：连续待机聆听 OR 不要求唤醒词 → 同一路 Mic + 分段 ASR（每段单独讯飞连接，避免双线程争麦）
+                    if self.music_unified_assistant and (
+                        self.music_unified_standby_continuous or not self.music_require_wake
                     ):
                         await self._unified_standby_free_listen_iteration()
                         continue
@@ -1686,6 +1710,9 @@ class VoiceAgent:
         self.tts_provider = tts_provider
         self.config_path = config_path or str(Path(__file__).resolve().parents[1] / "config.json")
         self.tts_config, self.default_voice_id = self._load_standalone_tts_config()
+        _tts_url_override = (os.getenv("BABY_TTS_API_URL", "") or "").strip()
+        if _tts_url_override:
+            self.tts_config["api_url"] = _tts_url_override
         self.local_tts_fallback_enabled = bool(self.tts_config.get("local_fallback_enabled", False))
         self.is_playing = False
         self.play_thread = None
@@ -1704,6 +1731,7 @@ class VoiceAgent:
         self.current_scene_audio_state_id = None
         self.current_scene_audio_config = None
         self.paused_scene_audio_config = None
+        self._scene_audio_explicitly_paused = False
         self._passive_playlist = []
         self._passive_playlist_index = 0
         self._duck_saved_volume = None
@@ -1827,7 +1855,10 @@ class VoiceAgent:
                     if self._speak_local_fallback(text, tts_params or {}):
                         self.log(f"本地TTS兜底播放完成: '{text}' (state: {state_id})")
                     else:
-                        self.log(f"❌ TTS生成失败: '{text}'")
+                        hint = ""
+                        if not self.local_tts_fallback_enabled:
+                            hint = "（可在 config.json 将 tts.local_fallback_enabled 设为 true 启用 Windows/系统本地播报兜底）"
+                        self.log(f"❌ TTS生成失败: '{text}'{hint}")
             except Exception as e:
                 self.log(f"TTS播放错误: {e}")
             finally:
@@ -1954,6 +1985,7 @@ class VoiceAgent:
 
     def pause_scene_audio(self):
         with self.scene_audio_lock:
+            self._scene_audio_explicitly_paused = True
             if self.current_scene_audio_config:
                 self.paused_scene_audio_config = dict(self.current_scene_audio_config)
             try:
@@ -1969,6 +2001,7 @@ class VoiceAgent:
             try:
                 if self.scene_mixer and self.current_scene_audio_path:
                     self.scene_mixer.music.unpause()
+                    self._scene_audio_explicitly_paused = False
                     return
             except Exception as e:
                 self.log(f"恢复场景音频失败: {e}")
@@ -1979,8 +2012,12 @@ class VoiceAgent:
                 self.current_scene_audio_state_id = None
                 self._apply_scene_audio(scene_audio, state_id)
 
+    def is_scene_audio_explicitly_paused(self) -> bool:
+        return bool(self._scene_audio_explicitly_paused)
+
     def _stop_scene_audio(self, clear_state=True):
         self.scene_audio_stop_event.set()
+        self._scene_audio_explicitly_paused = False
         try:
             if self.scene_mixer:
                 self.scene_mixer.music.stop()
@@ -2126,6 +2163,7 @@ class VoiceAgent:
         self.current_scene_audio_state_id = state_id
         self.current_scene_audio_config = dict(scene_audio)
         self.paused_scene_audio_config = None
+        self._scene_audio_explicitly_paused = False
 
         try:
             self._load_scene_audio_for_mixer(mixer, file_path)
@@ -2157,6 +2195,17 @@ class VoiceAgent:
         self._music_manifest_cached = MusicManifest(manifest_path, local_root=local_root, cloud_client=cloud)
         return self._music_manifest_cached
 
+    def _music_unified_scene_order(self) -> tuple[str, ...]:
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            order = (cfg.get("music") or {}).get("unified_playlist_scene_order")
+            if isinstance(order, list) and order:
+                return tuple(str(x) for x in order)
+        except Exception:
+            pass
+        return ("learn", "play", "sleep")
+
     def _rebuild_passive_playlist(self, state_id, scene_audio, resolved_abs_path: str):
         self._passive_playlist = []
         self._passive_playlist_index = 0
@@ -2167,45 +2216,30 @@ class VoiceAgent:
         audio_type = scene_audio.get("type", "none")
         if audio_type not in ("music", "white_noise"):
             return
-        project_root = Path(__file__).resolve().parents[1]
         try:
             rp = Path(resolved_abs_path).resolve()
         except OSError:
             return
         rp_str = str(rp)
-        parent = rp.parent
-        sibling_files = sorted(
-            [p for p in parent.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_PASSIVE_AUDIO_EXT],
-            key=lambda p: p.name.lower(),
-        )
-        if len(sibling_files) >= 2:
-            self._passive_playlist = [str(x.resolve()) for x in sibling_files]
-            try:
-                self._passive_playlist_index = self._passive_playlist.index(rp_str)
-            except ValueError:
-                self._passive_playlist_index = 0
+
+        manifest = self._ensure_music_manifest()
+        order = self._music_unified_scene_order()
+        tracks = manifest.unified_track_list(order, local_files_only=True)
+        paths = [src for (_sc, src) in tracks]
+
+        if not paths:
+            self._passive_playlist = [rp_str]
+            self._passive_playlist_index = 0
             return
 
-        manifest_scene = STATE_ID_TO_MANIFEST_SCENE.get(state_id or "")
-        if not manifest_scene:
-            self._passive_playlist = [rp_str]
-            self._passive_playlist_index = 0
+        if rp_str in paths:
+            self._passive_playlist = paths
+            self._passive_playlist_index = paths.index(rp_str)
             return
-        manifest = self._ensure_music_manifest()
-        resolved_list = []
-        for s in manifest.local_sources(manifest_scene):
-            if s and not str(s).startswith(("http://", "https://")) and os.path.isfile(s):
-                resolved_list.append(str(Path(s).resolve()))
-        if not resolved_list:
-            self._passive_playlist = [rp_str]
-            self._passive_playlist_index = 0
-            return
-        if rp_str not in resolved_list:
-            self._passive_playlist = [rp_str] + [x for x in resolved_list if x != rp_str]
-            self._passive_playlist_index = 0
-            return
-        self._passive_playlist = resolved_list
-        self._passive_playlist_index = resolved_list.index(rp_str)
+
+        # 当前文件不在 manifest 串联列表（如 soothing_audio 下单曲）：下一首仍进入 learn→play→sleep 顺序
+        self._passive_playlist = paths
+        self._passive_playlist_index = len(paths) - 1
 
     def _abs_to_rel_scene_path(self, abs_path: str) -> str:
         pr = Path(__file__).resolve().parents[1]

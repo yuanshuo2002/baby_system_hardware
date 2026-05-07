@@ -243,7 +243,8 @@ class BabyAgentSystem:
         radar_cfg = self.config.get("radar", {})
         checks.append(("视觉列表", "GET", os.getenv("BABY_VISION_LIST_URL", vision_cfg.get("list_url", "")), None))
         checks.append(("雷达数据", "GET", os.getenv("BABY_RADAR_API_URL", radar_cfg.get("api_url", "")), None))
-        checks.append(("TTS", "POST", self.config.get("tts", {}).get("api_url", ""), {
+        tts_url = os.getenv("BABY_TTS_API_URL", "").strip() or self.config.get("tts", {}).get("api_url", "")
+        checks.append(("TTS", "POST", tts_url, {
             "input": "服务测试",
             "voice": "001",
             "response_format": "wav",
@@ -300,10 +301,13 @@ class BabyAgentSystem:
             recognition_volume=int(music_cfg.get("recognition_volume", 20)),
         )
         self.ui_app.log_msg(f"[音乐直控] 当前播放器后端: {player.backend_label()}")
+        _uo = music_cfg.get("unified_playlist_scene_order") or ["learn", "play", "sleep"]
+        unified_order = tuple(str(x) for x in _uo)
         self._direct_music_controller = SmartMusicSystem(
             manifest,
             player,
             default_scene=music_cfg.get("default_scene", "sleep"),
+            unified_scene_order=unified_order,
         )
         return self._direct_music_controller
 
@@ -388,6 +392,34 @@ class BabyAgentSystem:
             return msg
 
         return None
+
+    def ui_music_previous(self):
+        msg = self.handle_direct_music_parsed({"action": "previous"})
+        if msg:
+            self.ui_app.log_msg(f"[播放器] {msg}")
+
+    def ui_music_next(self):
+        msg = self.handle_direct_music_parsed({"action": "next"})
+        if msg:
+            self.ui_app.log_msg(f"[播放器] {msg}")
+
+    def ui_music_pause_resume(self):
+        va = self.voice_agent
+        try:
+            if va.scene_audio_suspended_by_active:
+                ms = self._get_direct_music_controller()
+                ms.player.toggle_pause()
+                st = "已暂停" if ms.player.is_explicitly_paused() else "继续播放"
+                self.ui_app.log_msg(f"[播放器] {st}")
+                return
+            if va.is_scene_audio_explicitly_paused():
+                msg = self.handle_direct_music_parsed({"action": "resume"})
+            else:
+                msg = self.handle_direct_music_parsed({"action": "pause"})
+            if msg:
+                self.ui_app.log_msg(f"[播放器] {msg}")
+        except Exception as e:
+            self.ui_app.log_msg(f"[播放器] 暂停/播放切换失败: {e}")
 
     async def _tell_reviewed_story(self, command: str):
         from pathlib import Path as _Path
@@ -511,6 +543,12 @@ class BabyAgentSystem:
 
         if self.is_music_voice_control_running():
             self.ui_app.log_msg("音乐语音控制已在运行")
+            return
+
+        if getattr(self, "voice_assistant", None) is not None:
+            self.ui_app.log_msg(
+                "[音乐语音] 「开始监控」语音助手已在运行，麦克风由其独占；已跳过独立音乐监听线程，避免与讯飞听写/PvRecorder 双路争麦卡顿。"
+            )
             return
 
         from scripts.human_voice_command import run_music_voice_listener

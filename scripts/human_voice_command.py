@@ -51,6 +51,8 @@ SCENE_LABELS = {
     "play": "玩耍音乐",
 }
 LOCAL_FALLBACK_SCENE_ORDER = ("learn", "sleep", "play")
+# 语音「上一首/下一首」与 UI 播放器：按此顺序串联各场景 manifest 曲目（与 LOCAL_FALLBACK 无关）
+DEFAULT_UNIFIED_PLAYLIST_SCENE_ORDER = ("learn", "play", "sleep")
 WAKE_WORD_PREFIXES = ("小宝助手", "小宝", "宝宝助手", "小度小度", "智能保姆")
 SAFE_STORY_FALLBACK = (
     "从前有一只小兔子，住在软软的草地旁。晚上，月亮升起来了，小兔子和小星星说晚安，"
@@ -741,6 +743,25 @@ class MusicManifest:
 
         return sources
 
+    def unified_track_list(
+        self,
+        scene_order: tuple[str, ...] | None = None,
+        *,
+        local_files_only: bool = False,
+    ) -> list[tuple[str, str]]:
+        """按 scene_order 依次拼接各场景的 sources()，得到 [(scene, path_or_url), ...]。"""
+        order = scene_order or DEFAULT_UNIFIED_PLAYLIST_SCENE_ORDER
+        out: list[tuple[str, str]] = []
+        for scene in order:
+            for src in self.sources(scene):
+                if local_files_only:
+                    if src.startswith(("http://", "https://")):
+                        continue
+                    if not os.path.isfile(src):
+                        continue
+                out.append((scene, src))
+        return out
+
     def local_sources(self, scene: str) -> list[str]:
         sources: list[str] = []
         known_sources: set[str] = set()
@@ -798,6 +819,7 @@ class VLCMusicPlayer:
         self.instance = None
         self.player = None
         self.backend = "vlc"
+        self._paused_explicit = False
         try:
             import vlc  # type: ignore
 
@@ -862,6 +884,7 @@ class VLCMusicPlayer:
         log(f"识别结束，音乐音量恢复至 {target}%")
 
     def play(self, source: str, scene: str) -> None:
+        self._paused_explicit = False
         if self.backend == "pygame":
             pygame = self._ensure_pygame_mixer()
             if source.startswith(("http://", "https://")):
@@ -884,6 +907,7 @@ class VLCMusicPlayer:
         log(f"开始播放 {scene_label(scene)}: {source}")
 
     def stop(self) -> None:
+        self._paused_explicit = False
         if self.backend == "pygame":
             if self._pygame is not None:
                 self._pygame.mixer.music.stop()
@@ -893,6 +917,7 @@ class VLCMusicPlayer:
         log("已停止音乐")
 
     def pause(self) -> None:
+        self._paused_explicit = True
         if self.backend == "pygame":
             if self._pygame is not None:
                 self._pygame.mixer.music.pause()
@@ -902,6 +927,7 @@ class VLCMusicPlayer:
         log("已暂停音乐")
 
     def resume(self) -> None:
+        self._paused_explicit = False
         if self.backend == "pygame":
             if self._pygame is not None:
                 self._pygame.mixer.music.unpause()
@@ -910,14 +936,42 @@ class VLCMusicPlayer:
         self.player.set_pause(0)
         log("继续播放音乐")
 
+    def toggle_pause(self) -> None:
+        if self._paused_explicit:
+            self.resume()
+        else:
+            self.pause()
+
+    def is_explicitly_paused(self) -> bool:
+        return bool(self._paused_explicit)
+
 
 class SmartMusicSystem:
-    def __init__(self, manifest: MusicManifest, player: VLCMusicPlayer, default_scene: str = "sleep"):
+    def __init__(
+        self,
+        manifest: MusicManifest,
+        player: VLCMusicPlayer,
+        default_scene: str = "sleep",
+        unified_scene_order: tuple[str, ...] | None = None,
+    ):
         self.manifest = manifest
         self.player = player
         self.default_scene = default_scene
         self.current_scene = default_scene
         self.current_index = 0
+        self._unified_scene_order = unified_scene_order or DEFAULT_UNIFIED_PLAYLIST_SCENE_ORDER
+        self._unified_index = 0
+
+    def _sync_unified_index(self, scene: str, source: str) -> None:
+        unified = self.manifest.unified_track_list(self._unified_scene_order, local_files_only=False)
+        if not unified:
+            self._unified_index = 0
+            return
+        for i, (sc, src) in enumerate(unified):
+            if sc == scene and src == source:
+                self._unified_index = i
+                return
+        self._unified_index = 0
 
     def play_scene(self, scene_name: str, index: int | None = None) -> bool:
         scene = scene_name or self.default_scene
@@ -940,6 +994,7 @@ class SmartMusicSystem:
         self.current_scene = scene
         self.current_index = index
         self.player.play(source, scene)
+        self._sync_unified_index(scene, source)
         log(f"正在播放{scene_label(scene)}第 {index + 1} 首，共 {len(sources)} 首")
         return True
 
@@ -954,18 +1009,58 @@ class SmartMusicSystem:
         return None
 
     def next_track(self) -> bool:
-        sources = self.manifest.sources(self.current_scene)
-        if not sources:
+        unified = self.manifest.unified_track_list(self._unified_scene_order, local_files_only=False)
+        if not unified:
             return self.play_scene(self.current_scene)
-        next_index = (self.current_index + 1) % len(sources)
-        return self.play_scene(self.current_scene, next_index)
+        if len(unified) == 1:
+            scene, src = unified[0]
+            sources = self.manifest.sources(scene)
+            idx = sources.index(src) if src in sources else 0
+            self.current_scene = scene
+            self.current_index = idx
+            self.player.play(src, scene)
+            self._unified_index = 0
+            log(f"下一首 → {scene_label(scene)}（仅 1 条可用曲目）")
+            return True
+        self._unified_index = (self._unified_index + 1) % len(unified)
+        scene, src = unified[self._unified_index]
+        sources = self.manifest.sources(scene)
+        try:
+            idx = sources.index(src)
+        except ValueError:
+            idx = 0
+        self.current_scene = scene
+        self.current_index = idx
+        self.player.play(src, scene)
+        log(f"下一首 → {scene_label(scene)} 总序 {self._unified_index + 1}/{len(unified)}")
+        return True
 
     def previous_track(self) -> bool:
-        sources = self.manifest.sources(self.current_scene)
-        if not sources:
+        unified = self.manifest.unified_track_list(self._unified_scene_order, local_files_only=False)
+        if not unified:
             return self.play_scene(self.current_scene)
-        previous_index = (self.current_index - 1) % len(sources)
-        return self.play_scene(self.current_scene, previous_index)
+        if len(unified) == 1:
+            scene, src = unified[0]
+            sources = self.manifest.sources(scene)
+            idx = sources.index(src) if src in sources else 0
+            self.current_scene = scene
+            self.current_index = idx
+            self.player.play(src, scene)
+            self._unified_index = 0
+            log(f"上一首 → {scene_label(scene)}（仅 1 条可用曲目）")
+            return True
+        self._unified_index = (self._unified_index - 1) % len(unified)
+        scene, src = unified[self._unified_index]
+        sources = self.manifest.sources(scene)
+        try:
+            idx = sources.index(src)
+        except ValueError:
+            idx = 0
+        self.current_scene = scene
+        self.current_index = idx
+        self.player.play(src, scene)
+        log(f"上一首 → {scene_label(scene)} 总序 {self._unified_index + 1}/{len(unified)}")
+        return True
 
     def pause(self) -> None:
         self.player.pause()
@@ -986,6 +1081,7 @@ class SmartMusicSystem:
         self.current_scene = scene
         self.current_index = index or 0
         self.player.play(source, scene)
+        self._sync_unified_index(scene, source)
         return True
 
     def open_cloud_scene(self, scene_name: str, index: int | None = None) -> bool:
@@ -1271,7 +1367,14 @@ def main() -> None:
         normal_volume=int(music_cfg.get("normal_volume", 70)),
         recognition_volume=int(music_cfg.get("recognition_volume", 20)),
     )
-    music_system = SmartMusicSystem(manifest, player, default_scene=music_cfg.get("default_scene", "sleep"))
+    _uo = music_cfg.get("unified_playlist_scene_order") or ["learn", "play", "sleep"]
+    unified_order = tuple(str(x) for x in _uo)
+    music_system = SmartMusicSystem(
+        manifest,
+        player,
+        default_scene=music_cfg.get("default_scene", "sleep"),
+        unified_scene_order=unified_order,
+    )
     asr_client = IFlytekASRClient(config)
     recorder = CommandRecorder(
         device_index=args.device_index,

@@ -43,6 +43,13 @@ SECONDARY_TEXT = "#948A75"
 BORDER_COLOR = "#D9E9E7"
 SUCCESS_COLOR = "#8BC34A"
 WARNING_COLOR = "#FF9800"
+# 音乐播放器按钮：深底 + 白字，避免与 MAIN_BACKGROUND / 浅粉浅青混淆
+PLAYER_BTN_SIDE_FG = "#3D6B7A"
+PLAYER_BTN_SIDE_HOVER = "#325A66"
+PLAYER_BTN_CENTER_FG = "#B84D6B"
+PLAYER_BTN_CENTER_HOVER = "#A03F5A"
+PLAYER_BTN_TEXT = "#FFFFFF"
+PLAYER_ROW_LABEL_TEXT = "#3D4F5C"
 ERROR_COLOR = "#F44336"
 
 
@@ -363,6 +370,54 @@ class SmartCribApp(ctk.CTk):
             justify="left",
         ).pack(side="left", fill="x", expand=True)
 
+        music_player_row = ctk.CTkFrame(
+            self.voice_identity_frame,
+            fg_color=MODULE_BACKGROUND,
+            corner_radius=8,
+            border_width=1,
+            border_color=BORDER_COLOR,
+        )
+        music_player_row.pack(fill="x", padx=10, pady=(0, 8))
+        ctk.CTkLabel(
+            music_player_row,
+            text="播放器（顺序：learn → play → sleep，与语音「上一首/下一首」一致）",
+            font=("Microsoft YaHei", 9),
+            text_color=PLAYER_ROW_LABEL_TEXT,
+        ).pack(side="left", padx=(8, 8), pady=6)
+        ctk.CTkButton(
+            music_player_row,
+            text="⏮ 上一首",
+            width=86,
+            height=28,
+            font=("Microsoft YaHei", 10, "bold"),
+            fg_color=PLAYER_BTN_SIDE_FG,
+            hover_color=PLAYER_BTN_SIDE_HOVER,
+            text_color=PLAYER_BTN_TEXT,
+            command=self._ui_player_previous,
+        ).pack(side="left", padx=2, pady=6)
+        ctk.CTkButton(
+            music_player_row,
+            text="⏯ 暂停/播放",
+            width=102,
+            height=28,
+            font=("Microsoft YaHei", 10, "bold"),
+            fg_color=PLAYER_BTN_CENTER_FG,
+            hover_color=PLAYER_BTN_CENTER_HOVER,
+            text_color=PLAYER_BTN_TEXT,
+            command=self._ui_player_pause_resume,
+        ).pack(side="left", padx=2, pady=6)
+        ctk.CTkButton(
+            music_player_row,
+            text="下一首 ⏭",
+            width=86,
+            height=28,
+            font=("Microsoft YaHei", 10, "bold"),
+            fg_color=PLAYER_BTN_SIDE_FG,
+            hover_color=PLAYER_BTN_SIDE_HOVER,
+            text_color=PLAYER_BTN_TEXT,
+            command=self._ui_player_next,
+        ).pack(side="left", padx=2, pady=6)
+
         ppv_default = True
         try:
             cfg_fp = Path(__file__).resolve().parents[1] / "config.json"
@@ -408,6 +463,34 @@ class SmartCribApp(ctk.CTk):
                 self.music_porcupine_switch.deselect()
         except Exception:
             pass
+
+    def _ui_ensure_baby_system(self):
+        if not hasattr(self, "_system") or self._system is None:
+            from main import BabyAgentSystem
+
+            self._system = BabyAgentSystem(self)
+            self._system_initialized = True
+
+    def _ui_player_previous(self):
+        try:
+            self._ui_ensure_baby_system()
+            self._system.ui_music_previous()
+        except Exception as e:
+            self.log_msg(f"[播放器] 上一首失败: {e}")
+
+    def _ui_player_pause_resume(self):
+        try:
+            self._ui_ensure_baby_system()
+            self._system.ui_music_pause_resume()
+        except Exception as e:
+            self.log_msg(f"[播放器] 暂停/播放失败: {e}")
+
+    def _ui_player_next(self):
+        try:
+            self._ui_ensure_baby_system()
+            self._system.ui_music_next()
+        except Exception as e:
+            self.log_msg(f"[播放器] 下一首失败: {e}")
 
     def _setup_baby_state_simulation_block(self):
         """设置婴儿状态模拟按钮区域"""
@@ -831,9 +914,10 @@ class SmartCribApp(ctk.CTk):
     def _music_voice_tips_text(self):
         return (
             "音乐语音功能说明\n\n"
-            "1. 【推荐】music.unified_with_voice_assistant 为 true 时：点播/闲聊与「▶ 开始监控」共用同一路麦克风与同一条讯飞听写（已配置即走方言等参数），请先开始监控再在唤醒会话内说点播或闲聊，避免双线争麦。\n"
-            "2. 待机若想不说唤醒词就点播/闲聊，请在 config.json 将 music.require_wake_word 设为 false（误触风险增高）。\n"
-            "3. 若关掉一体化（unified false），可同时使用并行「Porcupine/连续听写」音乐线程 — 将再次与助手争用麦克风，不建议。\n\n"
+            "1. 【推荐】music.unified_with_voice_assistant 为 true：点播/闲聊与「▶ 开始监控」共用一路麦克风与讯飞听写。"
+            "讯飞 WebSocket 方言为「每说完一段音频才建立一次连接」，待机时无后台长连接；请勿并行开启独立「音乐语音」线程。\n"
+            "2. music.unified_standby_continuous_listen（默认 true）：待机循环分段聆听（接近实时）；设为 false 且 require_wake_word true 则待机仅走唤醒词检测。\n"
+            "3. 也可将 music.require_wake_word 设为 false 实现待机免唤醒（误触风险增高）。关闭一体化（unified false）再起音乐线程会与助手争麦，不建议。\n\n"
             "指令示例：\n"
             "   - 播放音乐（默认播放睡眠音乐）\n"
             "   - 播放睡眠第一首\n"

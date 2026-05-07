@@ -6,7 +6,7 @@ opencv-python>=4.8.0
 Pillow>=10.0.0
 requests>=2.31.0
 
-# 音频处理
+# 音频采集与播放
 sounddevice>=0.4.6
 soundfile>=0.12.1
 pvrecorder>=1.2.0
@@ -16,21 +16,27 @@ torch>=2.0.0
 pygame>=2.5.0
 pyttsx3>=2.90
 
-# 语音处理
+# 语音 VAD / ONNX
 silero-vad>=5.1
 onnxruntime>=1.17.0
 
-# 异步处理
-asyncio
+# 异步 HTTP（语音助手流式 LLM、TTS 请求等）
 aiohttp>=3.8.0
 
-# 图处理
+# LangGraph 编排
 langchain>=1.0.0
 langgraph>=0.0.20
 
-# 其他
+# 其它运行时
 python-dateutil>=2.9.0
 openai>=1.0.0
-xfyunsdkspeech>=0.0.4
 websocket-client>=1.8.0
-pathlib
+
+# 科大讯飞 HTTP SDK（scripts/human_voice_command 等可选路径）
+xfyunsdkspeech>=0.0.4
+
+# 表格转换脚本 convert_excel_to_claude_format.py
+pandas>=2.0.0
+
+# 可选：pytest tests/ 时使用
+# pytest>=8.0.0
