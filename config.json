@@ -111,6 +111,8 @@
     "state_transition_confirmations": 2,
     "state_transition_window_sec": 12,
     "state_transition_min_gap_sec": 1.0,
+    "sleep_to_happy_confirmations": 4,
+    "sleep_to_wake_confirmations": 3,
     "danger_action_confirmations": 1,
     "crying_confirmations": 1,
     "action_api_timeout_sec": 12,

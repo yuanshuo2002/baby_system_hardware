@@ -79,6 +79,7 @@ class BabyAgentSystem:
             tts_provider=None,
             config_path=self.config_path,
         )
+        self.voice_agent.set_user_audio_interrupt_callback(self._interrupt_direct_user_audio)
 
         self.notification_agent = NotificationAgent(self.redis_client, ui_app.log_msg)
         self.orchestrator = LangGraphOrchestrator(self.redis_client, ui_app.log_msg)
@@ -217,6 +218,10 @@ class BabyAgentSystem:
                     self.voice_agent.restore_scene_audio_after_recognition,
                 ),
                 identity_switch_notify=lambda i: self._notify_ui_identity_from_verbal_voice(i),
+                user_task_hooks=(
+                    self.voice_agent.begin_user_task,
+                    self.voice_agent.end_user_task,
+                ),
             )
 
             ui_id = self.ui_app.current_identity
@@ -362,6 +367,14 @@ class BabyAgentSystem:
             unified_scene_order=unified_order,
         )
         return self._direct_music_controller
+
+    def _interrupt_direct_user_audio(self, reason=""):
+        try:
+            if self._direct_music_controller is not None:
+                self._direct_music_controller.player.stop()
+                self.ui_app.log_msg(f"[音频仲裁] 已因高优先级状态中断主动音乐: {reason}")
+        except Exception as e:
+            self.ui_app.log_msg(f"[音频仲裁] 中断主动音乐失败: {e}")
 
     def handle_direct_music_command(self, text: str):
         from scripts.human_voice_command import parse_music_command

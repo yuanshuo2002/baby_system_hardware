@@ -13,6 +13,7 @@ from datetime import datetime
 from collections import deque
 
 from config.settings import LANGGRAPH_INPUT_CHANNEL, SOOTHING_COMMANDS_CHANNEL
+from core.vision_state_classifier import classify_baby_state
 from core.vision_api_client import VisionAPIClient
 
 
@@ -182,15 +183,7 @@ class FaceRecognitionSystem:
             self.api_busy = busy
 
     def _classify_response_category(self, text):
-        if not text:
-            return None
-        text_lower = str(text).lower()
-        priority_order = ["危险动作", "哭闹", "站立", "坐起", "翻身", "刚睡醒", "侧睡趴睡", "高兴玩耍", "熟睡"]
-        for category in priority_order:
-            for keyword in VisionAPIClient.CATEGORY_KEYWORDS.get(category, []):
-                if keyword in text_lower:
-                    return category
-        return None
+        return classify_baby_state(text)
 
     def _emit_analysis_result(self, response_text, face_down_url=""):
         category = self._classify_response_category(response_text)
@@ -611,6 +604,8 @@ class VideoAgent:
         self._state_transition_window = max(4.0, float(vc.get("state_transition_window_sec", 12.0)))
         self._state_transition_min_gap = max(0.5, float(vc.get("state_transition_min_gap_sec", 1.0)))
         self._default_state_confirmations = max(1, int(vc.get("state_transition_confirmations", 2)))
+        self._sleep_to_happy_confirmations = max(1, int(vc.get("sleep_to_happy_confirmations", 4)))
+        self._sleep_to_wake_confirmations = max(1, int(vc.get("sleep_to_wake_confirmations", 3)))
         self._state_confirmations = {
             "危险动作": max(1, int(vc.get("danger_action_confirmations", 1))),
             "哭闹": max(1, int(vc.get("crying_confirmations", 1))),
@@ -659,7 +654,15 @@ class VideoAgent:
         return True
 
     def _required_confirmations_for_category(self, category: str) -> int:
-        return self._state_confirmations.get(category, self._default_state_confirmations)
+        base = self._state_confirmations.get(category, self._default_state_confirmations)
+        if self._active_category in ("熟睡", "侧睡趴睡"):
+            if category == "高兴玩耍":
+                return max(base, self._sleep_to_happy_confirmations)
+            if category == "刚睡醒":
+                return max(base, self._sleep_to_wake_confirmations)
+        if self._active_category == "高兴玩耍" and category in ("熟睡", "侧睡趴睡"):
+            return max(base, 2)
+        return base
 
     def _should_publish_state_category(self, category: str) -> bool:
         if not category:

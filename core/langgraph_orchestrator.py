@@ -55,6 +55,58 @@ STATE_TRANSITION_CONFIRMATIONS = {
     "crying": 1,
     "danger_action": 1,
 }
+DEFAULT_AUDIO_POLICY = {
+    "priority": "passive",
+    "interrupt_user_task": False,
+    "defer_if_user_active": False,
+}
+STATE_AUDIO_POLICIES = {
+    "deep_sleep": {
+        "priority": "passive",
+        "interrupt_user_task": False,
+        "defer_if_user_active": False,
+    },
+    "happy_play": {
+        "priority": "passive",
+        "interrupt_user_task": False,
+        "defer_if_user_active": False,
+    },
+    "roll_over": {
+        "priority": "passive",
+        "interrupt_user_task": False,
+        "defer_if_user_active": False,
+    },
+    "just_wake_up": {
+        "priority": "passive",
+        "interrupt_user_task": False,
+        "defer_if_user_active": False,
+    },
+    "sit_up": {
+        "priority": "passive",
+        "interrupt_user_task": False,
+        "defer_if_user_active": False,
+    },
+    "side_tummy_sleep": {
+        "priority": "advisory",
+        "interrupt_user_task": False,
+        "defer_if_user_active": True,
+    },
+    "stand_up": {
+        "priority": "advisory",
+        "interrupt_user_task": False,
+        "defer_if_user_active": True,
+    },
+    "crying": {
+        "priority": "critical",
+        "interrupt_user_task": True,
+        "defer_if_user_active": False,
+    },
+    "danger_action": {
+        "priority": "critical",
+        "interrupt_user_task": True,
+        "defer_if_user_active": False,
+    },
+}
 
 
 class LangGraphOrchestrator:
@@ -142,7 +194,15 @@ class LangGraphOrchestrator:
         return state
 
     def _required_transition_confirmations(self, state_id: str) -> int:
-        return STATE_TRANSITION_CONFIRMATIONS.get(state_id, DEFAULT_TRANSITION_CONFIRMATIONS)
+        base = STATE_TRANSITION_CONFIRMATIONS.get(state_id, DEFAULT_TRANSITION_CONFIRMATIONS)
+        if self._active_state_id in {"deep_sleep", "side_tummy_sleep"}:
+            if state_id == "happy_play":
+                return max(base, 4)
+            if state_id == "just_wake_up":
+                return max(base, 3)
+        if self._active_state_id == "happy_play" and state_id in {"deep_sleep", "side_tummy_sleep"}:
+            return max(base, 2)
+        return base
 
     def _apply_state_transition_gate(self, state: BabyCareGraphState) -> BabyCareGraphState:
         if state.get("blocked_reason"):
@@ -222,6 +282,9 @@ class LangGraphOrchestrator:
         if not audio_config:
             return {**state, "should_audio": False}
 
+        audio_policy = dict(DEFAULT_AUDIO_POLICY)
+        audio_policy.update(STATE_AUDIO_POLICIES.get(state_id, {}))
+
         audio_type = audio_config.get("type", "tts")
         if audio_type == "tts":
             fallback_text = audio_config.get("text", audio_config.get("fallback_tts", ""))
@@ -231,6 +294,7 @@ class LangGraphOrchestrator:
                 "state_id": state_id,
                 "scene_audio": scene_audio,
                 "tts_params": tts_params,
+                "audio_policy": audio_policy,
                 "timestamp": state.get("timestamp", time.time()),
             }
         elif audio_type == "white_noise":
@@ -240,6 +304,7 @@ class LangGraphOrchestrator:
                 "fallback_tts": audio_config.get("fallback_tts", ""),
                 "scene_audio": scene_audio,
                 "tts_params": tts_params,
+                "audio_policy": audio_policy,
                 "timestamp": state.get("timestamp", time.time()),
             }
         elif audio_type == "music":
@@ -248,6 +313,7 @@ class LangGraphOrchestrator:
                 "state_id": state_id,
                 "scene_audio": scene_audio,
                 "tts_params": tts_params,
+                "audio_policy": audio_policy,
                 "timestamp": state.get("timestamp", time.time()),
             }
         else:

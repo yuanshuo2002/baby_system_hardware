@@ -72,11 +72,11 @@ RK3576 或 8GB 内存边缘板建议使用 20 FPS：
   "frames": 200,
   "duration_sec": 10.266,
   "fps": 19.48,
-  "open_ms": 614.82,
-  "frame_ms_avg": 0.499,
-  "frame_ms_p95": 0.532,
-  "frame_ms_p99": 15.348,
-  "frame_ms_max": 32.58,
+  "open_ms": 586.96,
+  "frame_ms_avg": 0.523,
+  "frame_ms_p95": 0.568,
+  "frame_ms_p99": 15.69,
+  "frame_ms_max": 32.619,
   "slow_threshold_ms": 120.0,
   "slow_frames": 0,
   "slow_ratio": 0.0,
@@ -126,6 +126,8 @@ RK3576 或 8GB 内存边缘板建议使用 20 FPS：
 - `action_recognition_without_face`: true，动作识别不再依赖人脸检测；背对、侧身、手机屏幕图片也会按识别间隔送后端分析。
 - `recognition_interval_sec`: 2.0，动作识别接口最短触发间隔。
 - `state_transition_confirmations`: 2，普通新状态需要连续确认 2 次才触发，降低误触。
+- `sleep_to_happy_confirmations`: 4，睡眠状态下短暂笑一下不会切到高兴玩耍，必须连续多次稳定确认。
+- `sleep_to_wake_confirmations`: 3，睡眠到刚睡醒需要更稳的确认，避免睁眼一下又睡回去时误触发。
 - `danger_action_confirmations` / `crying_confirmations`: 1，危险动作和哭闹保持快速触发。
 - `action_api_timeout_sec`: 12，动作识别请求超时，避免网络异常时线程长时间占用。
 - `record_fps`: 10，事件录像采样帧率。
@@ -144,6 +146,8 @@ RK3576 或 8GB 内存边缘板建议使用 20 FPS：
   "action_recognition_without_face": true,
   "recognition_interval_sec": 3.0,
   "state_transition_confirmations": 2,
+  "sleep_to_happy_confirmations": 4,
+  "sleep_to_wake_confirmations": 3,
   "danger_action_confirmations": 1,
   "crying_confirmations": 1,
   "record_fps": 8,
@@ -198,6 +202,6 @@ CPU 峰值：
 开发机在 2026-05-08 的 10 秒摄像头 + VideoAgent 测试结果为：
 
 - `fps`: 19.48
-- `frame_ms_p95`: 0.532ms
+- `frame_ms_p95`: 0.568ms
 - `slow_ratio`: 0.0
 - 结论：短时摄像头链路通过，建议继续按上面的 5 分钟和 60 分钟流程做长稳验证。

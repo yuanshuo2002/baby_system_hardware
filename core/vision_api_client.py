@@ -5,22 +5,15 @@ import time
 from typing import Optional, Callable, List, Dict, Any
 from datetime import datetime
 
+from core.vision_state_classifier import CATEGORY_KEYWORDS as STATE_CATEGORY_KEYWORDS
+from core.vision_state_classifier import classify_baby_state
+
 
 class VisionAPIClient:
     """视觉API客户端，用于轮询获取视觉分析结果并检测不同状态"""
     
     # 状态分类及关键词
-    CATEGORY_KEYWORDS = {
-        "熟睡": ["熟睡", "深睡", "睡得香", "安静睡觉", "睡得很沉"],
-        "侧睡趴睡": ["侧睡", "趴睡", "侧卧", "俯卧", "侧身睡", "趴着睡"],
-        "刚睡醒": ["刚睡醒", "醒来", "睡醒", "揉眼睛", "打哈欠", "伸懒腰"],
-        "坐起": ["坐起", "坐着", "坐起来", "坐立", "端坐"],
-        "翻身": ["翻身", "翻转", "滚动", "翻来覆去"],
-        "站立": ["站立", "站着", "站起来", "直立", "站起", "爬高", "攀爬", "边缘"],
-        "高兴玩耍": ["高兴", "开心", "玩耍", "笑", "微笑", "大笑", "玩乐", "游戏"],
-        "哭闹": ["哭闹", "哭", "大哭", "哭喊", "流泪", "哭泣", "难受", "痛苦", "不舒服", "难过", "疼痛", "受伤"],
-        "危险动作": ["危险", "摔倒", "跌落", "坠落", "碰撞", "撞", "磕", "碰", "跌倒", "翻倒", "窒息", "卡住", "被困", "挣扎", "独自", "无人看管", "离开", "消失"]
-    }
+    CATEGORY_KEYWORDS = STATE_CATEGORY_KEYWORDS
     
     def __init__(self, api_url: str = "http://223.247.96.246:30006/api/faceunderstand/list",
                  log_callback: Optional[Callable] = None,
@@ -117,17 +110,7 @@ class VisionAPIClient:
         if not imgcontent:
             return None
         
-        imgcontent_lower = imgcontent.lower()
-        
-        # 按优先级检查类别（危险动作优先级最高）
-        priority_order = ["危险动作", "哭闹", "站立", "坐起", "翻身", "刚睡醒", "侧睡趴睡", "高兴玩耍", "熟睡"]
-        
-        for category in priority_order:
-            keywords = self.CATEGORY_KEYWORDS.get(category, [])
-            for keyword in keywords:
-                if keyword in imgcontent_lower:
-                    return category
-        return None
+        return classify_baby_state(imgcontent)
     
     def _process_vision_item(self, item: Dict[str, Any]):
         """处理单个视觉数据项"""

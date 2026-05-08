@@ -86,6 +86,8 @@ class SmartCribApp(ctk.CTk):
         self._video_stopping = False
         self._video_update_pending = False
         self._video_update_lock = threading.Lock()
+        self._runtime_log_lock = threading.Lock()
+        self.runtime_log_path = self._create_runtime_log_file()
 
         self.bind("<Configure>", self.on_window_configure)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -93,6 +95,8 @@ class SmartCribApp(ctk.CTk):
         self.is_configuring = False
 
         self.layout_design()
+        if self.runtime_log_path:
+            self.log_msg(f"[日志] 本次运行日志文件: {self.runtime_log_path}")
 
         # 初始化 BabyAgentSystem
         self._initialize_system()
@@ -112,6 +116,47 @@ class SmartCribApp(ctk.CTk):
             self._video_target_fps = max(5, min(30, int(cfg.get("preview_fps", self._video_target_fps))))
         except Exception as e:
             self.log_msg(f"[摄像头] 读取视频配置失败，使用默认参数: {e}")
+
+    def _create_runtime_log_file(self):
+        try:
+            project_root = Path(__file__).resolve().parents[1]
+            log_dir = project_root / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            started_at = datetime.now()
+            log_path = log_dir / f"ui_runtime_{started_at.strftime('%Y%m%d_%H%M%S')}.md"
+            header = (
+                "# Smart Baby Monitor UI Runtime Log\n\n"
+                f"- Started: `{started_at.strftime('%Y-%m-%d %H:%M:%S')}`\n"
+                f"- Working directory: `{project_root}`\n"
+                f"- Python: `{sys.executable}`\n\n"
+                "| Time | Message |\n"
+                "|---|---|\n"
+            )
+            log_path.write_text(header, encoding="utf-8")
+            return log_path
+        except Exception as e:
+            try:
+                print(f"初始化运行日志文件失败: {e}")
+            except Exception:
+                pass
+            return None
+
+    def _append_runtime_log(self, timestamp: str, msg):
+        log_path = getattr(self, "runtime_log_path", None)
+        if not log_path:
+            return
+        try:
+            message = str(msg).replace("\r\n", "\n").replace("\r", "\n")
+            message = message.replace("|", "\\|").replace("\n", "<br>")
+            timestamp = str(timestamp).replace("|", "\\|")
+            with self._runtime_log_lock:
+                with Path(log_path).open("a", encoding="utf-8") as f:
+                    f.write(f"| {timestamp} | {message} |\n")
+        except Exception as e:
+            try:
+                print(f"写入运行日志失败: {e}")
+            except Exception:
+                pass
 
     def layout_design(self):
         self.scroll_frame = ctk.CTkScrollableFrame(
@@ -662,7 +707,9 @@ class SmartCribApp(ctk.CTk):
 
 
     def log_msg(self, msg):
-        time_str = datetime.now().strftime("%H:%M:%S")
+        now = datetime.now()
+        time_str = now.strftime("%H:%M:%S")
+        self._append_runtime_log(now.strftime("%Y-%m-%d %H:%M:%S"), msg)
 
         def _update():
             try:
