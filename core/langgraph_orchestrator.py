@@ -48,6 +48,13 @@ STATE_DEBOUNCE_SECONDS = {
     "crying": 15.0,
     "danger_action": 10.0,
 }
+DEFAULT_TRANSITION_CONFIRMATIONS = 2
+TRANSITION_CONFIRMATION_WINDOW_SECONDS = 12.0
+TRANSITION_CONFIRMATION_MIN_GAP_SECONDS = 1.0
+STATE_TRANSITION_CONFIRMATIONS = {
+    "crying": 1,
+    "danger_action": 1,
+}
 
 
 class LangGraphOrchestrator:
@@ -55,6 +62,12 @@ class LangGraphOrchestrator:
         self.redis_client = redis_client
         self.log_callback = log_callback
         self._last_dispatch_by_state: dict[str, float] = {}
+        self._active_state_id = ""
+        self._active_state_since = 0.0
+        self._pending_state_id = ""
+        self._pending_state_count = 0
+        self._pending_state_since = 0.0
+        self._pending_state_last_at = 0.0
         self.graph = self._build_graph()
         self.log("LangGraphOrchestrator initialized.")
 
@@ -126,7 +139,74 @@ class LangGraphOrchestrator:
                 "blocked_reason": f"{state.get('state_name', state_id)} 在 {cooldown:.0f}s 防抖窗口内",
             }
 
-        self._last_dispatch_by_state[state_id] = now
+        return state
+
+    def _required_transition_confirmations(self, state_id: str) -> int:
+        return STATE_TRANSITION_CONFIRMATIONS.get(state_id, DEFAULT_TRANSITION_CONFIRMATIONS)
+
+    def _apply_state_transition_gate(self, state: BabyCareGraphState) -> BabyCareGraphState:
+        if state.get("blocked_reason"):
+            return state
+
+        source = state.get("source", "unknown")
+        if source == "ui_simulation" or source not in VISION_EVENT_SOURCES:
+            return state
+
+        state_id = state.get("state_id", "")
+        if not state_id:
+            return state
+
+        now = time.time()
+        if state_id == self._active_state_id:
+            self._pending_state_id = ""
+            self._pending_state_count = 0
+            return {
+                **state,
+                "blocked_reason": f"{state.get('state_name', state_id)} 状态保持中，不重复触发",
+            }
+
+        raw_event = state.get("raw_event", {})
+        required = 1 if raw_event.get("stable_confirmed") else self._required_transition_confirmations(state_id)
+        if required <= 1:
+            self._active_state_id = state_id
+            self._active_state_since = now
+            self._pending_state_id = ""
+            self._pending_state_count = 0
+            return state
+
+        if state_id != self._pending_state_id or now - self._pending_state_since > TRANSITION_CONFIRMATION_WINDOW_SECONDS:
+            self._pending_state_id = state_id
+            self._pending_state_count = 1
+            self._pending_state_since = now
+            self._pending_state_last_at = now
+            return {
+                **state,
+                "blocked_reason": (
+                    f"{state.get('state_name', state_id)} 候选状态 1/{required}，等待稳定确认"
+                ),
+            }
+
+        if now - self._pending_state_last_at < TRANSITION_CONFIRMATION_MIN_GAP_SECONDS:
+            return {
+                **state,
+                "blocked_reason": f"{state.get('state_name', state_id)} 候选状态间隔过短，等待下一次确认",
+            }
+
+        self._pending_state_count += 1
+        self._pending_state_last_at = now
+        if self._pending_state_count < required:
+            return {
+                **state,
+                "blocked_reason": (
+                    f"{state.get('state_name', state_id)} 候选状态 "
+                    f"{self._pending_state_count}/{required}，等待稳定确认"
+                ),
+            }
+
+        self._active_state_id = state_id
+        self._active_state_since = now
+        self._pending_state_id = ""
+        self._pending_state_count = 0
         return state
 
     def _build_audio_command(self, state: BabyCareGraphState) -> BabyCareGraphState:
@@ -203,6 +283,7 @@ class LangGraphOrchestrator:
             return state
 
         self.log(f"LangGraph决策状态: {state.get('state_name')} ({state.get('state_id')})")
+        state_id = state.get("state_id", "")
 
         if state.get("should_audio") and state.get("audio_command"):
             self.redis_client.publish(SOOTHING_COMMANDS_CHANNEL, state["audio_command"])
@@ -215,6 +296,8 @@ class LangGraphOrchestrator:
         if not state.get("should_audio") and not state.get("should_notify"):
             return {**state, "blocked_reason": f"{state.get('state_name')} 无需音频或通知动作"}
 
+        if state_id:
+            self._last_dispatch_by_state[state_id] = time.time()
         return state
 
     def _build_graph(self):
@@ -224,6 +307,7 @@ class LangGraphOrchestrator:
         graph.add_node("normalize_event", self._normalize_event)
         graph.add_node("load_state_config", self._load_state_config)
         graph.add_node("apply_debounce", self._apply_debounce)
+        graph.add_node("apply_state_transition_gate", self._apply_state_transition_gate)
         graph.add_node("build_audio_command", self._build_audio_command)
         graph.add_node("build_notification_command", self._build_notification_command)
         graph.add_node("dispatch_actions", self._dispatch_actions)
@@ -231,7 +315,8 @@ class LangGraphOrchestrator:
         graph.add_edge(START, "normalize_event")
         graph.add_edge("normalize_event", "load_state_config")
         graph.add_edge("load_state_config", "apply_debounce")
-        graph.add_edge("apply_debounce", "build_audio_command")
+        graph.add_edge("apply_debounce", "apply_state_transition_gate")
+        graph.add_edge("apply_state_transition_gate", "build_audio_command")
         graph.add_edge("build_audio_command", "build_notification_command")
         graph.add_edge("build_notification_command", "dispatch_actions")
         graph.add_edge("dispatch_actions", END)

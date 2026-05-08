@@ -165,6 +165,10 @@ class MicMonitor:
         self._thread = None
         self._recorder = None
         self._vad_frame_counter = 0
+        self._state_lock = threading.RLock()
+        self._last_frame_time = 0.0
+        self._frames_written = 0
+        self._start_error = ""
 
         self._buf_lock = threading.Lock()
         self._buf = np.zeros(int(self.sample_rate * max_seconds), dtype=np.float32)
@@ -172,18 +176,30 @@ class MicMonitor:
         self._buf_size = self._buf.shape[0]
 
     def start(self):
-        if self._running:
-            return
-        self._running = True
-
-        self._recorder = PvRecorder(device_index=self.device_index, frame_length=self.frame_length)
-        self._recorder.start()
+        with self._state_lock:
+            if self._running:
+                return True
+            self._start_error = ""
+            try:
+                self._recorder = PvRecorder(device_index=self.device_index, frame_length=self.frame_length)
+                self._recorder.start()
+            except Exception as e:
+                self._running = False
+                self._start_error = str(e)
+                self._close_recorder()
+                self.assistant.log(f"麦克风启动失败，稍后重试: {e}")
+                return False
+            self._running = True
 
         def run():
             try:
                 while self._running:
                     try:
-                        frame = self._recorder.read()
+                        recorder = self._recorder
+                        if recorder is None:
+                            time.sleep(0.02)
+                            continue
+                        frame = recorder.read()
                         audio_i16 = np.asarray(frame, dtype=np.int16)
                         audio_f32 = audio_i16.astype(np.float32) / 32768.0
 
@@ -205,38 +221,61 @@ class MicMonitor:
                             self.assistant._silero_vad_process(audio_f32)
                         self._write_ring(audio_f32)
                     except Exception as e:
-                        self.assistant.log(f"MicMonitor 单帧异常: {e}")
-                        time.sleep(0.02)
+                        if self._running:
+                            self.assistant.log(f"MicMonitor 单帧异常: {e}")
+                            time.sleep(0.02)
             except Exception as e:
                 self.assistant.log(f"MicMonitor 错误: {e}")
             finally:
-                try:
-                    if self._recorder:
-                        self._recorder.stop()
-                        self._recorder.delete()
-                except Exception:
-                    pass
-                self._recorder = None
+                self._running = False
+                self._close_recorder()
 
         self._thread = threading.Thread(target=run, daemon=True, name="MicMonitor")
         self._thread.start()
+        return True
 
     def stop(self):
-        self._running = False
-        if self._recorder:
+        with self._state_lock:
+            self._running = False
+            self._close_recorder()
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        self._thread = None
+
+    def _close_recorder(self):
+        recorder = self._recorder
+        self._recorder = None
+        if recorder:
             try:
-                self._recorder.stop()
+                recorder.stop()
             except Exception:
                 pass
             try:
-                self._recorder.delete()
+                recorder.delete()
             except Exception:
                 pass
-            self._recorder = None
+
+    def is_running(self) -> bool:
+        return bool(self._running and self._recorder is not None)
+
+    @property
+    def frames_written(self) -> int:
+        with self._buf_lock:
+            return int(self._frames_written)
+
+    def last_frame_age(self) -> float:
+        with self._buf_lock:
+            last = self._last_frame_time
+        if not last:
+            return float("inf")
+        return time.time() - last
 
     def _write_ring(self, x: np.ndarray):
         x = np.asarray(x, dtype=np.float32).flatten()
         n = x.shape[0]
+        if n <= 0:
+            return
         with self._buf_lock:
             w = self._buf_w
             end = w + n
@@ -247,6 +286,8 @@ class MicMonitor:
                 self._buf[w:] = x[:first]
                 self._buf[:end % self._buf_size] = x[first:]
             self._buf_w = end % self._buf_size
+            self._frames_written += n
+            self._last_frame_time = time.time()
 
     def read_last_seconds(self, seconds: float) -> np.ndarray:
         n = int(self.sample_rate * seconds)
@@ -258,6 +299,22 @@ class MicMonitor:
                 return self._buf[start:w].copy()
             else:
                 return np.concatenate([self._buf[start:], self._buf[:w]]).copy()
+
+    def read_since(self, frame_cursor: int, max_seconds: float = 0.5) -> tuple[np.ndarray, int]:
+        with self._buf_lock:
+            current = int(self._frames_written)
+            available = current - int(frame_cursor)
+            if available <= 0:
+                return np.zeros((0,), dtype=np.float32), current
+            max_samples = int(max(1, self.sample_rate * max_seconds))
+            n = max(1, min(available, max_samples, self._buf_size))
+            w = self._buf_w
+            start = (w - n) % self._buf_size
+            if start < w:
+                chunk = self._buf[start:w].copy()
+            else:
+                chunk = np.concatenate([self._buf[start:], self._buf[:w]]).copy()
+            return chunk, current
 
 
 class IntegratedVoiceAssistant:
@@ -272,8 +329,8 @@ class IntegratedVoiceAssistant:
         music_duck_hooks: tuple[Callable[[], None], Callable[[], None]] | None = None,
         identity_switch_notify: Callable[[str], None] | None = None,
     ):
-        self.vad_model = load_compatible_vad_model()
-        self.vad_model.eval()
+        self.vad_model = None
+        self._vad_model_lock = threading.Lock()
 
         self.log_callback = log_callback
         self.status_callback = status_callback
@@ -370,11 +427,16 @@ class IntegratedVoiceAssistant:
         frame_length = int(self.voice_config.get("pv_frame_length", 512))
         self._mic_vad_stride = max(1, int(self.voice_config.get("vad_process_stride", 2)))
         self.mic = MicMonitor(device_index=device_index, assistant=self, frame_length=frame_length, max_seconds=25)
-        self.mic.start()
+        self._mic_retry_after = 0.0
+        self._mic_retry_interval = float(self.voice_config.get("mic_retry_interval", 2.0))
+        self._mic_ready_logged = False
 
         self._init_cache()
         self.io_executor = ThreadPoolExecutor(max_workers=8)
         self.loop = None
+        self._thread = None
+        self._thread_lock = threading.Lock()
+        self._asr_lock = threading.Lock()
 
         self.vad_speech_threshold = self.voice_config.get("vad_speech_threshold", 0.003)
         self.vad_silence_duration = self.voice_config.get("vad_silence_duration", 1.5)
@@ -398,7 +460,7 @@ class IntegratedVoiceAssistant:
         self.music_unified_listen_gap_sec = max(0.05, min(2.0, g))
         self.music_llm_min_len = int(music_cfg.get("llm_chat_min_text_len", 2))
 
-        self.log("✅ 语音系统初始化完成 (PvRecorder + EchoGate)")
+        self.log("✅ 语音系统初始化完成 (lazy MicMonitor + EchoGate)")
 
     def log(self, text):
         # 过滤掉DEBUG级别的日志，减少日志打印重复
@@ -412,6 +474,52 @@ class IntegratedVoiceAssistant:
     def update_status(self, status_text, color="#10b981"):
         if self.status_callback:
             self.status_callback(status_text, color)
+
+    def _ensure_vad_model(self):
+        if self.vad_model is not None:
+            return self.vad_model
+        with self._vad_model_lock:
+            if self.vad_model is not None:
+                return self.vad_model
+            try:
+                model = load_compatible_vad_model()
+                model.eval()
+                self.vad_model = model
+                self.log("Silero VAD 模型已后台加载")
+            except Exception as e:
+                self.log(f"Silero VAD 加载失败，暂时关闭打断检测: {e}")
+                self.vad_model = None
+            return self.vad_model
+
+    def _ensure_mic_running(self) -> bool:
+        if self.mic and self.mic.is_running() and self.mic.last_frame_age() < 2.0:
+            if not self._mic_ready_logged:
+                self.log("麦克风监听已就绪")
+                self._mic_ready_logged = True
+            return True
+
+        now = time.time()
+        if now < self._mic_retry_after:
+            return False
+
+        self._mic_retry_after = now + max(0.5, self._mic_retry_interval)
+        ok = bool(self.mic and self.mic.start())
+        if ok:
+            self._mic_ready_logged = False
+            deadline = time.time() + 1.0
+            while self.running_flag and time.time() < deadline:
+                if self.mic.last_frame_age() < 0.5:
+                    self.log("麦克风监听已就绪")
+                    self._mic_ready_logged = True
+                    return True
+                time.sleep(0.03)
+            return True
+
+        self.update_status("⚠️ 麦克风等待中", "#f59e0b")
+        return False
+
+    async def _ensure_mic_running_async(self) -> bool:
+        return await self.loop.run_in_executor(self.io_executor, self._ensure_mic_running)
 
     def _init_identities(self):
         identities_config = self.config.get("identities", {})
@@ -893,8 +1001,20 @@ class IntegratedVoiceAssistant:
             self.vad_interrupt_detected = False
             return
 
-        with torch.no_grad():
-            prob = float(self.vad_model(torch.from_numpy(audio_frame), 16000).item())
+        model = self._ensure_vad_model()
+        if model is None:
+            self._vad_speech_ms = 0
+            self.vad_interrupt_detected = False
+            return
+
+        try:
+            with torch.no_grad():
+                prob = float(model(torch.from_numpy(audio_frame), 16000).item())
+        except Exception as e:
+            self.log(f"VAD 推理异常，跳过本帧: {e}")
+            self._vad_speech_ms = 0
+            self.vad_interrupt_detected = False
+            return
 
         frame_ms = int(len(audio_frame) / 16000 * 1000)
 
@@ -923,14 +1043,21 @@ class IntegratedVoiceAssistant:
 
     def record_audio(self, is_wake_mode=False):
         try:
+            if not self._ensure_mic_running():
+                return None
+
             max_duration = self.max_recording_duration_wake if is_wake_mode else self.max_recording_duration_conv
             # 对于唤醒词模式，使用更短的静音超时时间
             silence_timeout = 0.5 if is_wake_mode else self.vad_silence_duration
 
             audio_chunks = []
+            pre_speech_chunks = []
+            pre_speech_samples = 0
+            max_pre_speech_samples = int(self.sample_rate * 0.35)
             start_time = time.time()
             speech_detected = False
             silence_start = None
+            frame_cursor = self.mic.frames_written
 
             step = 0.1
 
@@ -940,9 +1067,10 @@ class IntegratedVoiceAssistant:
 
                 if self.is_speaking:
                     time.sleep(step)
+                    frame_cursor = self.mic.frames_written
                     continue
 
-                chunk = self.mic.read_last_seconds(step)
+                chunk, frame_cursor = self.mic.read_since(frame_cursor, max_seconds=0.35)
                 if chunk.size == 0:
                     time.sleep(step)
                     continue
@@ -952,6 +1080,10 @@ class IntegratedVoiceAssistant:
                 if vol > self.vad_speech_threshold:
                     speech_detected = True
                     silence_start = None
+                    if pre_speech_chunks:
+                        audio_chunks.extend(pre_speech_chunks)
+                        pre_speech_chunks = []
+                        pre_speech_samples = 0
                     audio_chunks.append(chunk)
                 else:
                     if speech_detected:
@@ -960,85 +1092,160 @@ class IntegratedVoiceAssistant:
                         elif time.time() - silence_start > silence_timeout:
                             break
                         audio_chunks.append(chunk)
+                    else:
+                        pre_speech_chunks.append(chunk)
+                        pre_speech_samples += int(chunk.size)
+                        while pre_speech_samples > max_pre_speech_samples and pre_speech_chunks:
+                            removed = pre_speech_chunks.pop(0)
+                            pre_speech_samples -= int(removed.size)
 
                 time.sleep(step)
 
             if speech_detected and audio_chunks:
-                return np.concatenate(audio_chunks, axis=0).flatten()
+                audio = np.concatenate(audio_chunks, axis=0).flatten()
+                max_samples = int(max_duration * self.sample_rate)
+                if audio.size > max_samples:
+                    audio = audio[-max_samples:]
+                return audio
             return None
         except Exception as e:
             self.log(f"录音错误: {e}")
             return None
 
+    def _prepare_audio_for_asr(self, audio_data: np.ndarray) -> np.ndarray:
+        audio = np.asarray(audio_data, dtype=np.float32).flatten()
+        if audio.size == 0:
+            return audio
+        audio = audio[np.isfinite(audio)]
+        if audio.size == 0:
+            return audio
+
+        max_seconds = max(self.max_recording_duration_conv, self.max_recording_duration_wake)
+        max_samples = int(self.sample_rate * max_seconds)
+        if audio.size > max_samples:
+            audio = audio[-max_samples:]
+
+        frame = max(1, int(self.sample_rate * 0.05))
+        pad = int(self.sample_rate * 0.25)
+        speech_floor = max(float(self.vad_speech_threshold) * 0.65, 0.0012)
+        hits = []
+        for start in range(0, audio.size, frame):
+            chunk = audio[start:start + frame]
+            if chunk.size == 0:
+                continue
+            rms = float(np.sqrt(np.mean(chunk ** 2) + 1e-8))
+            if rms > speech_floor:
+                hits.append((start, start + chunk.size))
+
+        if hits:
+            start = max(0, hits[0][0] - pad)
+            end = min(audio.size, hits[-1][1] + pad)
+            audio = audio[start:end]
+
+        if audio.size < int(self.sample_rate * 0.18):
+            return np.zeros((0,), dtype=np.float32)
+        return np.clip(audio, -1.0, 1.0).astype(np.float32, copy=False)
+
+    def _bounded_asr_timeouts(self, audio_data: np.ndarray) -> tuple[float, float]:
+        duration = max(0.1, len(audio_data) / float(self.sample_rate))
+        iflytek_cfg = self.config.get("iflytek", {})
+        configured_ws = float(iflytek_cfg.get("websocket_timeout_sec", 25))
+        configured_http = float(self.asr_timeout)
+        realtime_cap = float(self.asr_config.get("realtime_timeout", 10))
+        realtime_cap = max(4.0, min(30.0, realtime_cap))
+
+        ws_timeout = min(configured_ws, realtime_cap, max(4.0, duration + 5.0))
+        http_timeout = min(configured_http, realtime_cap, max(3.0, duration + 4.0))
+        return ws_timeout, http_timeout
+
     def transcribe_audio(self, audio_data: np.ndarray) -> str:
         if audio_data is None:
             return ""
 
-        # 科大讯飞 WebSocket 听写（方言等）：仅在三要素齐全且配置开启时启用，避免无凭证时每句都报错
-        if self._ifly_ws_asr_effective:
-            try:
-                from core.iflytek_ws_asr import transcribe_numpy_with_config
+        audio_data = self._prepare_audio_for_asr(audio_data)
+        if audio_data.size == 0:
+            return ""
 
-                ws_text = transcribe_numpy_with_config(
-                    audio_data,
-                    self.sample_rate,
-                    self.config,
-                    self.asr_speach_type,
-                    log_fn=self.log,
-                )
-                ws_text = (ws_text or "").strip()
-                if ws_text:
-                    return ws_text
-            except Exception as e:
-                self.log(f"讯飞 WebSocket ASR 失败: {e}")
-            if not self._ifly_ws_fallback_http:
-                self.log(
-                    "ASR：讯飞 WebSocket 得到空文本或报错，且 iflytek.websocket_fallback_http=false，"
-                    "已跳过 HTTP 兜底，系统将提示「没听清」。请改为 true（推荐），或检查 .env 中 IFLYTEK_* 凭证与网络。"
-                )
-                return ""
-            self.log("ASR：讯飞 WebSocket 无有效文字，改用 asr.api_url HTTP 兜底")
+        if not self._asr_lock.acquire(timeout=0.2):
+            self.log("ASR 正忙，跳过本次短音频识别，避免请求堆积")
+            return ""
 
         try:
-            # 直接在内存中处理音频数据，避免临时文件操作
-            import io
-            audio_buffer = io.BytesIO()
-            sf.write(audio_buffer, audio_data, self.sample_rate, format='WAV')
-            audio_buffer.seek(0)
+            ws_timeout, http_timeout = self._bounded_asr_timeouts(audio_data)
+            # 科大讯飞 WebSocket 听写（方言等）：仅在三要素齐全且配置开启时启用，避免无凭证时每句都报错
+            if self._ifly_ws_asr_effective:
+                try:
+                    from core.iflytek_ws_asr import transcribe_numpy_with_config
 
-            result_text = ""
-            extra_data = {}
-            if self.asr_speach_type:
-                extra_data["speach_type"] = self.asr_speach_type
-            if self.asr_language:
-                extra_data["language"] = self.asr_language
-            post_kw: dict[str, Any] = {
-                "files": {"file": ("audio.wav", audio_buffer, "audio/wav")},
-                "timeout": self.asr_timeout,
-            }
-            if extra_data:
-                post_kw["data"] = extra_data
-            resp = requests.post(self.asr_api_url, **post_kw)
-            if resp.status_code == 200:
-                res = resp.json()
-                if isinstance(res, dict):
-                    result_text = res.get("text", "") or res.get("result", "")
-                elif isinstance(res, list) and len(res) > 0:
-                    first_item = res[0]
-                    if isinstance(first_item, dict):
-                        result_text = first_item.get("text", "")
-                    elif isinstance(first_item, str):
-                        result_text = first_item
-            else:
-                self.log(f"ASR HTTP {resp.status_code}，应答非成功")
-            return (result_text or "").strip()
-        except Exception as e:
-            err_low = str(e).lower()
-            if "timeout" in err_low or "timed out" in err_low:
-                self.log(f"ASR 请求超时 ({self.asr_timeout}s)")
-            else:
-                self.log(f"ASR处理错误: {e}")
-            return ""
+                    ws_config = dict(self.config)
+                    ws_iflytek = dict(ws_config.get("iflytek", {}))
+                    ws_iflytek["websocket_timeout_sec"] = ws_timeout
+                    ws_config["iflytek"] = ws_iflytek
+                    ws_text = transcribe_numpy_with_config(
+                        audio_data,
+                        self.sample_rate,
+                        ws_config,
+                        self.asr_speach_type,
+                        log_fn=self.log,
+                    )
+                    ws_text = (ws_text or "").strip()
+                    if ws_text:
+                        return ws_text
+                except Exception as e:
+                    self.log(f"讯飞 WebSocket ASR 失败: {e}")
+                if not self._ifly_ws_fallback_http:
+                    self.log(
+                        "ASR：讯飞 WebSocket 得到空文本或报错，且 iflytek.websocket_fallback_http=false，"
+                        "已跳过 HTTP 兜底，系统将提示「没听清」。请改为 true（推荐），或检查 .env 中 IFLYTEK_* 凭证与网络。"
+                    )
+                    return ""
+                self.log("ASR：讯飞 WebSocket 无有效文字，改用 asr.api_url HTTP 兜底")
+
+            try:
+                # 直接在内存中处理音频数据，避免临时文件操作
+                import io
+                audio_buffer = io.BytesIO()
+                sf.write(audio_buffer, audio_data, self.sample_rate, format='WAV')
+                audio_buffer.seek(0)
+
+                result_text = ""
+                extra_data = {}
+                if self.asr_speach_type:
+                    extra_data["speach_type"] = self.asr_speach_type
+                if self.asr_language:
+                    extra_data["language"] = self.asr_language
+                post_kw: dict[str, Any] = {
+                    "files": {"file": ("audio.wav", audio_buffer, "audio/wav")},
+                    "timeout": http_timeout,
+                }
+                if extra_data:
+                    post_kw["data"] = extra_data
+                resp = requests.post(self.asr_api_url, **post_kw)
+                if resp.status_code == 200:
+                    res = resp.json()
+                    if isinstance(res, dict):
+                        result_text = res.get("text", "") or res.get("result", "")
+                    elif isinstance(res, list) and len(res) > 0:
+                        first_item = res[0]
+                        if isinstance(first_item, dict):
+                            result_text = first_item.get("text", "")
+                        elif isinstance(first_item, str):
+                            result_text = first_item
+                else:
+                    self.log(f"ASR HTTP {resp.status_code}，应答非成功")
+                return (result_text or "").strip()
+            except Exception as e:
+                err_low = str(e).lower()
+                if "timeout" in err_low or "timed out" in err_low:
+                    self.log(f"ASR 请求超时 ({http_timeout:.1f}s)")
+                else:
+                    self.log(f"ASR处理错误: {e}")
+                return ""
+        finally:
+            try:
+                self._asr_lock.release()
+            except Exception:
+                pass
 
     async def call_llm_stream(self, text: str):
         self._refresh_identity_from_ui()
@@ -1609,10 +1816,8 @@ class IntegratedVoiceAssistant:
 
                 else:
                     self._refresh_identity_from_ui()
-                    # 合并助手时：连续待机聆听 OR 不要求唤醒词 → 同一路 Mic + 分段 ASR（每段单独讯飞连接，避免双线程争麦）
-                    if self.music_unified_assistant and (
-                        self.music_unified_standby_continuous or not self.music_require_wake
-                    ):
+                    # 只有明确关闭唤醒词时，待机才允许自由听写和闲聊，避免普通环境说话触发回复。
+                    if self.music_unified_assistant and not self.music_require_wake:
                         await self._unified_standby_free_listen_iteration()
                         continue
 
@@ -1625,6 +1830,9 @@ class IntegratedVoiceAssistant:
                             self.log("本地检测到唤醒词！")
                             text = await self.loop.run_in_executor(self.io_executor, lambda: self.transcribe_audio(audio))
                             wake_command = self._extract_after_wake_word(text)
+                            if wake_command is None:
+                                self.log("本地唤醒候选未通过 ASR 唤醒词确认，已忽略")
+                                continue
                             if wake_command and await self._try_handle_direct_command(wake_command):
                                 self.log("本地唤醒后识别到直接语音指令，已执行")
                                 continue
@@ -1664,8 +1872,14 @@ class IntegratedVoiceAssistant:
                 await asyncio.sleep(1.0)
 
     def start_thread(self):
-        self.running_flag = True
-        threading.Thread(target=self._entry_point, daemon=True, name="VoiceAssistantThread").start()
+        with self._thread_lock:
+            if self._thread and self._thread.is_alive():
+                self.log("语音助手线程已在运行")
+                return
+            self.running_flag = True
+            self.stop_speaking = False
+            self._thread = threading.Thread(target=self._entry_point, daemon=True, name="VoiceAssistantThread")
+            self._thread.start()
 
     def _entry_point(self):
         self.loop = asyncio.new_event_loop()
@@ -1673,13 +1887,29 @@ class IntegratedVoiceAssistant:
 
         async def _bootstrap():
             self._refresh_identity_from_ui()
-            await self._prewarm_tts_prompts()
+            await self._ensure_mic_running_async()
+            asyncio.create_task(self._prewarm_tts_prompts())
+            self.loop.run_in_executor(self.io_executor, self._ensure_vad_model)
             await self._main_loop()
 
         try:
             self.loop.run_until_complete(_bootstrap())
-        except Exception:
-            pass
+        except Exception as e:
+            if self.running_flag:
+                self.log(f"语音助手线程异常退出: {e}")
+        finally:
+            try:
+                pending = [task for task in asyncio.all_tasks(self.loop) if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except Exception:
+                pass
+            try:
+                self.loop.close()
+            except Exception:
+                pass
 
     def stop(self):
         self.running_flag = False
@@ -1691,16 +1921,10 @@ class IntegratedVoiceAssistant:
             pass
         if hasattr(self, "mic") and self.mic:
             self.mic.stop()
-        if self.loop:
-            try:
-                self.loop.stop()
-            except Exception:
-                pass
-        while self._play_lock.locked():
-            try:
-                self._play_lock.release()
-            except Exception:
-                break
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._thread = None
 
 
 class VoiceAgent:

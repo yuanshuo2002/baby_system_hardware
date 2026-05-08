@@ -75,7 +75,17 @@ class SmartCribApp(ctk.CTk):
         self._music_voice_tip_textbox = None
         self._video_thread = None
         self._video_cap_lock = threading.Lock()
+        self._video_capture_opening = False
+        self._video_camera_index = 0
+        self._video_width = 640
+        self._video_height = 480
+        self._video_target_fps = 20
+        self._video_last_perf_log = 0.0
+        self._video_slow_frames = 0
+        self._video_frames_seen = 0
         self._video_stopping = False
+        self._video_update_pending = False
+        self._video_update_lock = threading.Lock()
 
         self.bind("<Configure>", self.on_window_configure)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -91,6 +101,17 @@ class SmartCribApp(ctk.CTk):
             self.sync_music_porcupine_switch_from_system()
         except Exception:
             pass
+
+    def apply_video_config(self, vision_config):
+        """从 config.json 应用摄像头预览参数；限制范围避免边缘设备被过高帧率拖垮。"""
+        cfg = vision_config or {}
+        try:
+            self._video_camera_index = max(0, int(cfg.get("camera_index", self._video_camera_index)))
+            self._video_width = max(320, min(1280, int(cfg.get("camera_width", self._video_width))))
+            self._video_height = max(240, min(720, int(cfg.get("camera_height", self._video_height))))
+            self._video_target_fps = max(5, min(30, int(cfg.get("preview_fps", self._video_target_fps))))
+        except Exception as e:
+            self.log_msg(f"[摄像头] 读取视频配置失败，使用默认参数: {e}")
 
     def layout_design(self):
         self.scroll_frame = ctk.CTkScrollableFrame(
@@ -913,31 +934,21 @@ class SmartCribApp(ctk.CTk):
 
     def _music_voice_tips_text(self):
         return (
-            "音乐语音功能说明\n\n"
-            "1. 【推荐】music.unified_with_voice_assistant 为 true：点播/闲聊与「▶ 开始监控」共用一路麦克风与讯飞听写。"
-            "讯飞 WebSocket 方言为「每说完一段音频才建立一次连接」，待机时无后台长连接；请勿并行开启独立「音乐语音」线程。\n"
-            "2. music.unified_standby_continuous_listen（默认 true）：待机循环分段聆听（接近实时）；设为 false 且 require_wake_word true 则待机仅走唤醒词检测。\n"
-            "3. 也可将 music.require_wake_word 设为 false 实现待机免唤醒（误触风险增高）。关闭一体化（unified false）再起音乐线程会与助手争麦，不建议。\n\n"
-            "指令示例：\n"
-            "   - 播放音乐（默认播放睡眠音乐）\n"
-            "   - 播放睡眠第一首\n"
-            "   - 播放学习第二首\n"
-            "   - 播放玩耍第三首\n"
-            "   - 播放睡眠音乐 / 学习音乐 / 玩耍音乐\n"
+            "语音唤醒词\n\n"
+            "   - 小宝助手\n"
+            "   - 小度小度\n"
+            "   - 宝宝助手\n"
+            "   - 智能保姆\n\n"
+            "唤醒后可说\n\n"
+            "   - 播放音乐\n"
+            "   - 播放睡眠音乐 / 播放睡眠第一首 / 来点哄睡音乐\n"
+            "   - 播放学习音乐 / 播放学习第一首\n"
             "   - 下一首 / 切下一首 / 换一首 / 切歌\n"
             "   - 上一首 / 切上一首\n"
-            "   - 暂停 / 暂停一下 / 继续播放 / 停止播放\n\n"
-            "云端音乐指令：\n"
-            "   - 打开云端音乐\n"
-            "   - 选择云端睡眠音乐\n"
-            "   - 下载云端学习音乐\n"
-            "   - 上传当前音乐到云端\n\n"
-            "模糊表达也支持：\n"
-            "   - 来点哄睡音乐\n"
-            "   - 播放儿歌\n"
-            "   - 讲个故事（AI生成后会二次安全审核）\n\n"
-            "非音乐话术：系统会走大模型简短回复并 TTS 播报（需在 config.json music.fallback_to_llm_chat 开启，且已配置 llm / tts）。\n\n"
-            "勾选 Porcupine 时，可先说唤醒词以降低误触发；关闭连续听写时请勿在嘈杂环境长时间开启。"
+            "   - 暂停 / 暂停一下\n"
+            "   - 继续播放\n"
+            "   - 停止播放 / 别播了\n"
+            "   - 讲个故事 / 讲一个睡前故事"
         )
 
     def show_music_voice_tips(self, event=None):
@@ -1113,10 +1124,7 @@ class SmartCribApp(ctk.CTk):
                 hover_color="#FFEB85"
             )
 
-            with self._video_cap_lock:
-                self.video_cap = cv2.VideoCapture(0)
-            self._video_thread = threading.Thread(target=self.video_loop, daemon=True, name="CameraPreviewThread")
-            self._video_thread.start()
+            self._start_video_capture_async()
             self.animate_radar()
 
             from main import BabyAgentSystem
@@ -1137,10 +1145,20 @@ class SmartCribApp(ctk.CTk):
             else:
                 self.log_msg(f"[DEBUG] _system 已存在，实例ID: {id(self._system)}")
 
-            if not hasattr(self._system, '_voice_assistant_started'):
-                self.log_msg(f"[DEBUG] 启动语音助手")
-                self._system.start_voice_assistant()
-                self._system._voice_assistant_started = True
+            voice_started = bool(getattr(self._system, "_voice_assistant_started", False))
+            voice_starting = bool(getattr(self._system, "_voice_assistant_starting", False))
+            if not voice_started and not voice_starting:
+                self.log_msg(f"[DEBUG] 后台启动语音助手")
+
+                def _start_voice():
+                    try:
+                        self._system.start_voice_assistant()
+                    except Exception as e:
+                        self.log_msg(f"语音助手后台启动异常: {e}")
+
+                threading.Thread(target=_start_voice, daemon=True, name="VoiceAssistantStartupThread").start()
+            elif voice_starting:
+                self.log_msg("语音助手正在启动中，跳过重复启动")
             else:
                 self.log_msg("语音助手已启动，跳过")
             self.log_msg("✅ 监控已启动")
@@ -1161,6 +1179,8 @@ class SmartCribApp(ctk.CTk):
             self.update_status_ui("💤 睡眠中", SUCCESS_COLOR)
 
     def _release_video_capture_async(self):
+        self._video_capture_opening = False
+
         def _release():
             try:
                 with self._video_cap_lock:
@@ -1175,11 +1195,77 @@ class SmartCribApp(ctk.CTk):
 
         threading.Thread(target=_release, daemon=True, name="CameraReleaseThread").start()
 
-    def video_loop(self):
-        time.sleep(0.2)
+    def _start_video_capture_async(self):
+        if self._video_capture_opening:
+            return
+        self._video_capture_opening = True
+        self.video_label.configure(text="摄像头启动中...")
 
+        def _open_camera():
+            cap = None
+            try:
+                backend = cv2.CAP_DSHOW if os.name == "nt" else (cv2.CAP_V4L2 if sys.platform.startswith("linux") else 0)
+                cap = cv2.VideoCapture(self._video_camera_index, backend) if backend else cv2.VideoCapture(self._video_camera_index)
+                if (not cap or not cap.isOpened()) and backend:
+                    if cap:
+                        cap.release()
+                    cap = cv2.VideoCapture(self._video_camera_index)
+                if cap:
+                    try:
+                        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._video_width)
+                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._video_height)
+                        cap.set(cv2.CAP_PROP_FPS, self._video_target_fps)
+                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    except Exception:
+                        pass
+                if not cap or not cap.isOpened():
+                    raise RuntimeError("摄像头打开失败")
+                for _ in range(3):
+                    try:
+                        cap.read()
+                    except Exception:
+                        break
+                with self._video_cap_lock:
+                    old_cap = self.video_cap
+                    self.video_cap = cap
+                if old_cap:
+                    try:
+                        old_cap.release()
+                    except Exception:
+                        pass
+                self._video_capture_opening = False
+                self._video_last_perf_log = time.time()
+                self._video_slow_frames = 0
+                self._video_frames_seen = 0
+                self.log_msg(f"✅ 摄像头已打开：{self._video_width}x{self._video_height}@{self._video_target_fps}fps")
+                if self.is_monitoring and (not self._video_thread or not self._video_thread.is_alive()):
+                    self._video_thread = threading.Thread(target=self.video_loop, daemon=True, name="CameraPreviewThread")
+                    self._video_thread.start()
+            except Exception as e:
+                if cap:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                self._video_capture_opening = False
+                self.is_monitoring = False
+                try:
+                    self.after(0, lambda: self.monitor_btn.configure(
+                        text="▶ 开始监控",
+                        fg_color=SECONDARY_COLOR,
+                        hover_color="#00a896",
+                    ))
+                    self.after(0, lambda msg=str(e): self.video_label.configure(image=None, text=f"摄像头启动失败: {msg}"))
+                except Exception:
+                    pass
+                self.log_msg(f"摄像头启动失败: {e}")
+
+        threading.Thread(target=_open_camera, daemon=True, name="CameraOpenThread").start()
+
+    def video_loop(self):
         last_update_time = time.time()
-        update_interval = 0.05
+        update_interval = 1.0 / max(1, int(self._video_target_fps))
 
         while self.is_monitoring:
             try:
@@ -1202,14 +1288,26 @@ class SmartCribApp(ctk.CTk):
                 time.sleep(0.01)
                 continue
 
+            frame_start = time.perf_counter()
+            update_reserved = False
             try:
                 with self._video_cap_lock:
                     cap = self.video_cap
-                    if not cap or not cap.isOpened():
-                        break
+                    opening = self._video_capture_opening
+                if not cap:
+                    if opening:
+                        time.sleep(0.05)
+                        continue
+                    break
+                if not cap.isOpened():
+                    break
+                with self._video_cap_lock:
+                    if cap is not self.video_cap:
+                        continue
                     ret, frame = cap.read()
                 if not ret or frame is None:
-                    break
+                    time.sleep(0.03)
+                    continue
 
                 frame = cv2.flip(frame, 1)
 
@@ -1228,11 +1326,18 @@ class SmartCribApp(ctk.CTk):
                 if processed_frame is None or not hasattr(processed_frame, 'shape'):
                     processed_frame = frame
 
+                with self._video_update_lock:
+                    if self._video_update_pending:
+                        last_update_time = current_time
+                        continue
+                    self._video_update_pending = True
+                    update_reserved = True
+
                 frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
                 img = Image.fromarray(frame_rgb)
 
-                target_width = 640
-                target_height = 480
+                target_width = self._video_width
+                target_height = self._video_height
 
                 img_ratio = img.width / img.height
                 target_ratio = target_width / target_height
@@ -1244,7 +1349,8 @@ class SmartCribApp(ctk.CTk):
                     new_height = target_height
                     new_width = int(new_height * img_ratio)
 
-                img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
+                if img.size != (new_width, new_height):
+                    img = img.resize((new_width, new_height), Image.Resampling.BILINEAR)
 
                 ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(new_width, new_height))
 
@@ -1255,13 +1361,34 @@ class SmartCribApp(ctk.CTk):
                             self.video_label.image = ctk_img
                     except Exception:
                         pass
+                    finally:
+                        with self._video_update_lock:
+                            self._video_update_pending = False
 
                 try:
                     self.after(0, _update_video)
+                    update_reserved = False
                 except Exception:
+                    with self._video_update_lock:
+                        self._video_update_pending = False
                     break
                 last_update_time = current_time
+                elapsed = time.perf_counter() - frame_start
+                self._video_frames_seen += 1
+                if elapsed > 0.12:
+                    self._video_slow_frames += 1
+                now = time.time()
+                if now - self._video_last_perf_log >= 10.0:
+                    fps = self._video_frames_seen / max(0.001, now - self._video_last_perf_log)
+                    slow = self._video_slow_frames
+                    self._video_frames_seen = 0
+                    self._video_slow_frames = 0
+                    self._video_last_perf_log = now
+                    self.log_msg(f"[摄像头] 预览约 {fps:.1f} FPS，慢帧 {slow} 次/10s")
             except Exception as e:
+                if update_reserved:
+                    with self._video_update_lock:
+                        self._video_update_pending = False
                 try:
                     self.after(0, lambda msg=str(e): self.log_msg(f"[摄像头] 预览循环异常（已跳过本帧）: {msg}"))
                 except Exception:

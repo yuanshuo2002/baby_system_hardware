@@ -59,6 +59,8 @@ class BabyAgentSystem:
         self.config = self._load_system_config()
         vision_cfg = self.config.get("vision_api", {})
         radar_cfg = self.config.get("radar", {})
+        if hasattr(self.ui_app, "apply_video_config"):
+            self.ui_app.apply_video_config(vision_cfg)
 
         self.video_agent = VideoAgent(
             self.redis_client,
@@ -67,6 +69,10 @@ class BabyAgentSystem:
         )
 
         self.voice_assistant = None
+        self._voice_assistant_lock = threading.Lock()
+        self._voice_assistant_starting = False
+        self._voice_assistant_started = False
+        self._voice_assistant_stop_requested = False
         self.voice_agent = VoiceAgent(
             self.redis_client,
             ui_app.log_msg,
@@ -177,17 +183,30 @@ class BabyAgentSystem:
             pass
 
     def start_voice_assistant(self):
+        assistant = None
+        with self._voice_assistant_lock:
+            if self._voice_assistant_starting:
+                self.ui_app.log_msg("语音助手正在启动中，跳过重复启动请求")
+                return False
+            if self.voice_assistant and self._voice_assistant_started:
+                self.ui_app.log_msg("语音助手已在运行，跳过重复启动")
+                return True
+            self._voice_assistant_starting = True
+            self._voice_assistant_stop_requested = False
+
         try:
             if self.is_music_voice_control_running() and not self.music_unifies_voice_assistant():
                 self.ui_app.log_msg("音乐语音控制正在高优先级监听，跳过普通语音助手以避免麦克风冲突")
-                return
+                with self._voice_assistant_lock:
+                    self._voice_assistant_starting = False
+                return False
 
             self.ui_app.log_msg("正在启动语音服务 (PvRecorder/WASAPI)...")
             import os
             self.ui_app.log_msg(f"[DEBUG] 加载配置文件: {self.config_path}")
             self.ui_app.log_msg(f"[DEBUG] 配置文件存在: {os.path.exists(self.config_path)}")
 
-            self.voice_assistant = IntegratedVoiceAssistant(
+            assistant = IntegratedVoiceAssistant(
                 config_path=self.config_path,
                 log_callback=self.ui_app.log_msg,
                 status_callback=self.ui_app.update_status_ui,
@@ -199,16 +218,28 @@ class BabyAgentSystem:
                 ),
                 identity_switch_notify=lambda i: self._notify_ui_identity_from_verbal_voice(i),
             )
-            self.ui_app.log_msg("语音系统初始化完成，开始测试服务连接...")
 
-            try:
-                self.voice_assistant._test_service_connectivity()
-            except Exception as e:
-                self.ui_app.log_msg(f"⚠️ 服务连接测试异常: {e}")
-            self._diagnose_external_services()
+            ui_id = self.ui_app.current_identity
+            if ui_id not in assistant.identities:
+                ui_id = assistant.current_identity_id
+            if ui_id != assistant.current_identity_id:
+                assistant.switch_identity(ui_id)
+
+            abort_start = False
+            with self._voice_assistant_lock:
+                if self._voice_assistant_stop_requested:
+                    self._voice_assistant_starting = False
+                    self._voice_assistant_started = False
+                    abort_start = True
+            if abort_start:
+                assistant.stop()
+                return False
+
+            self.voice_assistant = assistant
+            self.voice_agent.tts_provider = assistant
 
             self.ui_app.log_msg("启动语音监听线程...")
-            self.voice_assistant.start_thread()
+            assistant.start_thread()
 
             # 启动视觉API监控
             if not self.vision_api_client.is_running():
@@ -222,20 +253,41 @@ class BabyAgentSystem:
                 self.radar_data_client.start()
                 self.ui_app.log_msg("✅ 毫米波雷达数据获取已启动")
 
-            ui_id = self.ui_app.current_identity
-            if ui_id not in self.voice_assistant.identities:
-                ui_id = self.voice_assistant.current_identity_id
-            if ui_id != self.voice_assistant.current_identity_id:
-                self.voice_assistant.switch_identity(ui_id)
+            threading.Thread(
+                target=self._diagnose_voice_services,
+                args=(assistant,),
+                daemon=True,
+                name="VoiceServiceDiagnosticsThread",
+            ).start()
 
-            identity_info = self.voice_assistant.get_current_identity()
-            self.ui_app.log_msg(f"✅ 语音助手启动成功，当前身份: {identity_info['name']}，等待唤醒词：{self.voice_assistant.voice_config['wake_word']}")
+            with self._voice_assistant_lock:
+                self._voice_assistant_started = True
+                self._voice_assistant_starting = False
 
-            self.voice_agent.tts_provider = self.voice_assistant
+            identity_info = assistant.get_current_identity()
+            self.ui_app.log_msg(f"✅ 语音助手启动成功，当前身份: {identity_info['name']}，等待唤醒词：{assistant.voice_config['wake_word']}")
+            return True
 
         except Exception as e:
             self.ui_app.log_msg(f"❌ 语音助手启动失败: {e}")
+            try:
+                if assistant:
+                    assistant.stop()
+            except Exception:
+                pass
             self.voice_assistant = None
+            self.voice_agent.tts_provider = None
+            with self._voice_assistant_lock:
+                self._voice_assistant_started = False
+                self._voice_assistant_starting = False
+            return False
+
+    def _diagnose_voice_services(self, assistant):
+        try:
+            assistant._test_service_connectivity()
+        except Exception as e:
+            self.ui_app.log_msg(f"⚠️ 服务连接测试异常: {e}")
+        self._diagnose_external_services()
 
     def _diagnose_external_services(self):
         checks = []
@@ -456,6 +508,10 @@ class BabyAgentSystem:
                 self.ui_app.log_msg(f"停止语音助手时出错: {e}")
             self.voice_assistant = None
             self.voice_agent.tts_provider = None
+        with self._voice_assistant_lock:
+            self._voice_assistant_stop_requested = True
+            self._voice_assistant_started = False
+            self._voice_assistant_starting = False
 
     def is_music_voice_control_running(self) -> bool:
         return self.music_voice_thread is not None and self.music_voice_thread.is_alive()

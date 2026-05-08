@@ -10,15 +10,9 @@ from PIL import Image, ImageDraw, ImageFont
 import requests
 from typing import Optional
 from datetime import datetime
+from collections import deque
 
-try:
-    import pygame
-    pygame.mixer.init()
-    _PYGAME_AVAILABLE = True
-except Exception:
-    _PYGAME_AVAILABLE = False
-
-from config.settings import LANGGRAPH_INPUT_CHANNEL, VIDEO_ANOMALY_CHANNEL, NOTIFICATION_COMMANDS_CHANNEL
+from config.settings import LANGGRAPH_INPUT_CHANNEL, SOOTHING_COMMANDS_CHANNEL
 from core.vision_api_client import VisionAPIClient
 
 
@@ -26,60 +20,87 @@ from core.vision_api_client import VisionAPIClient
 # 视频录制类
 # ---------------------------------------------------------
 class VideoRecorder:
-    def __init__(self, fps=30):
-        self.fps = fps
-        self.buffer = []  # 用于存储视频帧的缓冲区
-        self.record_duration = 6  # 录制时长（秒）
+    def __init__(self, fps=10, record_duration=6, max_width=480):
+        self.fps = max(1, int(fps))
+        self.record_duration = max(1, int(record_duration))  # 录制时长（秒）
+        self.max_width = max(160, int(max_width)) if max_width else 0
+        self.buffer = deque()  # 用于存储视频帧的缓冲区
+        self.max_frames = max(1, int(self.record_duration * self.fps))
         self.is_recording = False
         self.lock = threading.Lock()
         self.video_filename = None
+        self.started_at = 0.0
+        self._last_frame_saved_at = 0.0
     
     def start_recording(self):
         with self.lock:
-            self.buffer = []
+            self.buffer = deque(maxlen=self.max_frames)
             self.is_recording = True
+            self.started_at = time.time()
+            self._last_frame_saved_at = 0.0
     
     def stop_recording(self):
         with self.lock:
             self.is_recording = False
+            self.started_at = 0.0
+            self._last_frame_saved_at = 0.0
     
     def add_frame(self, frame):
+        now = time.time()
         with self.lock:
             if self.is_recording:
+                min_interval = 1.0 / max(1, self.fps)
+                if self._last_frame_saved_at and now - self._last_frame_saved_at < min_interval:
+                    return
+                self._last_frame_saved_at = now
+                if self.max_width and frame.shape[1] > self.max_width:
+                    scale = self.max_width / float(frame.shape[1])
+                    frame = cv2.resize(
+                        frame,
+                        (self.max_width, max(1, int(frame.shape[0] * scale))),
+                        interpolation=cv2.INTER_AREA,
+                    )
                 self.buffer.append(frame.copy())
-                max_frames = self.record_duration * self.fps
-                if len(self.buffer) > max_frames:
-                    self.buffer.pop(0)
+
+    def discard(self):
+        with self.lock:
+            self.is_recording = False
+            self.started_at = 0.0
+            self._last_frame_saved_at = 0.0
+            self.buffer.clear()
     
     def save_video(self):
         with self.lock:
             if not self.buffer:
                 return None
-            
-            first_frame = self.buffer[0]
-            height, width = first_frame.shape[:2]
 
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            self.video_filename = f"face_video_{timestamp}.mp4"
+            frames = list(self.buffer)
 
-            # 避免 Windows 环境中 H.264/OpenH264 DLL 版本冲突。
-            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            out = cv2.VideoWriter(self.video_filename, fourcc, self.fps, (width, height))
+        first_frame = frames[0]
+        height, width = first_frame.shape[:2]
 
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        video_filename = f"face_video_{timestamp}.mp4"
+
+        # 避免 Windows 环境中 H.264/OpenH264 DLL 版本冲突。
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        out = cv2.VideoWriter(video_filename, fourcc, self.fps, (width, height))
+
+        if not out.isOpened():
+            fourcc = cv2.VideoWriter_fourcc(*'MJPG')
+            video_filename = f"face_video_{timestamp}.avi"
+            out = cv2.VideoWriter(video_filename, fourcc, self.fps, (width, height))
             if not out.isOpened():
-                fourcc = cv2.VideoWriter_fourcc(*'MJPG')
-                self.video_filename = f"face_video_{timestamp}.avi"
-                out = cv2.VideoWriter(self.video_filename, fourcc, self.fps, (width, height))
-                if not out.isOpened():
-                    return None
+                return None
 
-            for frame in self.buffer:
-                if frame.shape[:2] != (height, width):
-                    frame = cv2.resize(frame, (width, height))
-                out.write(frame)
-            
-            out.release()
-            return self.video_filename
+        for frame in frames:
+            if frame.shape[:2] != (height, width):
+                frame = cv2.resize(frame, (width, height))
+            out.write(frame)
+
+        out.release()
+        self.video_filename = video_filename
+        return video_filename
     
     def cleanup(self):
         # 仅仅作为备用清理，主逻辑中会主动删除
@@ -91,37 +112,44 @@ class VideoRecorder:
 
 
 class FaceRecognitionSystem:
-    def __init__(self, log_callback=None, result_callback=None, vision_config=None):
+    def __init__(self, log_callback=None, result_callback=None, alert_callback=None, vision_config=None):
         self.log_callback = log_callback
         self.result_callback = result_callback
+        self.alert_callback = alert_callback
         vision_config = vision_config or {}
         self.api_response = ""
         self.response_lock = threading.Lock()
+        self._api_state_lock = threading.Lock()
         self.api_busy = False
         self._last_recognition_time = 0
-        self._recognition_interval = 3.0
+        self._recognition_interval = max(0.8, float(vision_config.get("recognition_interval_sec", 2.0)))
         self._consecutive_api_failures = 0
         self._api_backoff_until = 0.0
-        self._max_api_backoff = 60.0
+        self._max_api_backoff = max(5.0, float(vision_config.get("max_api_backoff_sec", 60.0)))
         self._last_api_error_log_time = 0.0
         self._api_error_log_interval = 20.0
+        self._api_timeout_sec = max(3.0, float(vision_config.get("action_api_timeout_sec", 12.0)))
+        self._api_jpeg_quality = max(35, min(95, int(vision_config.get("api_jpeg_quality", 72))))
+        self._api_frame_max_width = max(0, int(vision_config.get("api_frame_max_width", 640)))
 
         self.api_url = os.getenv("BABY_VISION_ACTION_API_URL", vision_config.get("action_api_url", "http://223.247.96.246:30006/api/vlm/request_vl_url_multi"))
         self.storage_url = os.getenv("BABY_VISION_STORAGE_URL", vision_config.get("storage_url", "http://223.247.96.246:30006/api/faceunderstand/add"))
         self.upload_url = os.getenv("BABY_VISION_UPLOAD_URL", vision_config.get("upload_url", "http://223.247.96.246:30001/vlm_api/upload"))
-        self.confidence_threshold = 0.9
+        self.confidence_threshold = max(0.3, min(0.95, float(vision_config.get("face_confidence_threshold", 0.6))))
 
         self.net = self._load_face_detector()
-        self.video_recorder = VideoRecorder(fps=30)
-
-        # 未知人员报警音
-        self._alarm_sound_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "fire-alarm.mp3"
+        self.video_recorder = VideoRecorder(
+            fps=int(vision_config.get("record_fps", 10)),
+            record_duration=int(vision_config.get("record_duration_sec", 6)),
+            max_width=int(vision_config.get("record_frame_max_width", 480)),
         )
-        self._alarm_playing = False
-        self._last_alarm_time = 0
-        self._alarm_cooldown = 50  # 50秒内不重复报警
+
+        self._unknown_alert_text = str(vision_config.get("unknown_person_alert_text", "检测到未知人员啦"))
+        self._unknown_alert_cooldown = max(10.0, float(vision_config.get("unknown_person_alert_cooldown_sec", 90.0)))
+        self._unknown_alert_min_confirmations = max(1, int(vision_config.get("unknown_person_alert_min_confirmations", 1)))
+        self._unknown_alert_window = max(5.0, float(vision_config.get("unknown_person_alert_window_sec", 20.0)))
+        self._unknown_alert_hits = deque()
+        self._last_unknown_alert_time = 0.0
 
     def log(self, text):
         try:
@@ -149,6 +177,10 @@ class FaceRecognitionSystem:
         self._api_backoff_until = time.time() + backoff_seconds
         self._log_api_error_throttled(f"{message}，暂停摄像头动作识别请求 {backoff_seconds:.0f}s 后重试")
 
+    def _set_api_busy(self, busy: bool):
+        with self._api_state_lock:
+            self.api_busy = busy
+
     def _classify_response_category(self, text):
         if not text:
             return None
@@ -163,7 +195,7 @@ class FaceRecognitionSystem:
     def _emit_analysis_result(self, response_text, face_down_url=""):
         category = self._classify_response_category(response_text)
         if not category or not self.result_callback:
-            return
+            return False
         event = {
             "category": category,
             "description": response_text,
@@ -171,33 +203,66 @@ class FaceRecognitionSystem:
             "detected_at": time.time(),
         }
         try:
-            self.result_callback(event)
+            return bool(self.result_callback(event))
         except Exception as e:
             self.log(f"摄像头识别结果回调失败: {e}")
+            return False
 
-    def _play_alarm(self):
-        """播放未知人员报警音（50秒内不重复）"""
+    def _is_unknown_person_positive(self, text: str) -> bool:
+        if not text:
+            return False
+        compact = str(text).replace(" ", "").replace("\n", "")
+        negative_phrases = (
+            "未检测到未知人员",
+            "没有检测到未知人员",
+            "未发现未知人员",
+            "没有发现未知人员",
+            "无未知人员",
+            "没有未知人员",
+            "未检测到陌生人",
+            "没有检测到陌生人",
+            "未发现陌生人",
+            "没有发现陌生人",
+            "无陌生人",
+            "没有陌生人",
+            "不是未知人员",
+        )
+        if any(phrase in compact for phrase in negative_phrases):
+            return False
+        positive_phrases = ("未知人员", "陌生人", "陌生人员", "陌生面孔", "陌生成人", "陌生访客")
+        return any(phrase in compact for phrase in positive_phrases)
+
+    def _maybe_emit_unknown_person_alert(self, response_text: str):
+        if not self._is_unknown_person_positive(response_text):
+            return
         now = time.time()
-        if now - self._last_alarm_time < self._alarm_cooldown:
+
+        while self._unknown_alert_hits and now - self._unknown_alert_hits[0] > self._unknown_alert_window:
+            self._unknown_alert_hits.popleft()
+        self._unknown_alert_hits.append(now)
+
+        if len(self._unknown_alert_hits) < self._unknown_alert_min_confirmations:
+            self.log(
+                f"检测到未知人员候选，等待确认 "
+                f"({len(self._unknown_alert_hits)}/{self._unknown_alert_min_confirmations})"
+            )
             return
-        if self._alarm_playing:
+
+        if now - self._last_unknown_alert_time < self._unknown_alert_cooldown:
+            remaining = int(self._unknown_alert_cooldown - (now - self._last_unknown_alert_time))
+            self.log(f"未知人员提醒已触发过，{remaining}s 内不重复播报")
             return
-        if not _PYGAME_AVAILABLE:
-            self.log("⚠️ pygame未安装，无法播放报警音")
+
+        self._last_unknown_alert_time = now
+        if not self.alert_callback:
+            self.log(f"⚠️ {self._unknown_alert_text}")
             return
-        if not os.path.exists(self._alarm_sound_path):
-            self.log(f"⚠️ 报警音文件不存在: {self._alarm_sound_path}")
-            return
+
         try:
-            self._alarm_playing = True
-            pygame.mixer.music.load(self._alarm_sound_path)
-            pygame.mixer.music.play()
-            self._last_alarm_time = time.time()
-            self.log(f"⚠️ 检测到未知人员，正在播放报警音!")
+            self.alert_callback(self._unknown_alert_text, response_text)
+            self.log(f"⚠️ 已播报未知人员提醒: {self._unknown_alert_text}")
         except Exception as e:
-            self.log(f"播放报警音失败: {e}")
-        finally:
-            self._alarm_playing = False
+            self.log(f"未知人员语音提醒失败: {e}")
 
     def _load_face_detector(self):
         # 尝试多个路径查找模型文件
@@ -330,7 +395,7 @@ class FaceRecognitionSystem:
             
             # 保存本地视频
             local_video_path = self.video_recorder.save_video()
-            self.video_recorder.stop_recording()
+            self.video_recorder.discard()
             
             remote_video_url = None
             if local_video_path:
@@ -370,23 +435,31 @@ class FaceRecognitionSystem:
         response = requests.post(
             self.api_url,
             files={"image": file_payload},
-            timeout=30
+            timeout=self._api_timeout_sec
         )
         if response.status_code in (400, 415, 422):
             response = requests.post(
                 self.api_url,
                 files={"file": file_payload},
-                timeout=30
+                timeout=self._api_timeout_sec
             )
         return response
 
     def _api_thread_task(self, frame):
-        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 75]
+        if self._api_frame_max_width and frame.shape[1] > self._api_frame_max_width:
+            scale = self._api_frame_max_width / float(frame.shape[1])
+            frame = cv2.resize(
+                frame,
+                (self._api_frame_max_width, max(1, int(frame.shape[0] * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), self._api_jpeg_quality]
         ok, img_encoded = cv2.imencode(".jpg", frame, encode_param)
         if not ok:
             with self.response_lock:
                 self.api_response = "API请求失败: 摄像头画面编码失败"
-            self.api_busy = False
+            self.video_recorder.discard()
+            self._set_api_busy(False)
             return
 
         face_down_url = ""
@@ -420,14 +493,16 @@ class FaceRecognitionSystem:
             with self.response_lock:
                 self.api_response = f"API请求失败: {e}"
         finally:
-            self.api_busy = False
+            self._set_api_busy(False)
 
-        self._emit_analysis_result(response_text, face_down_url)
+        event_accepted = self._emit_analysis_result(response_text, face_down_url)
+        if not event_accepted and not self._is_unknown_person_positive(response_text):
+            face_down_url = ""
+            should_save_video = False
 
-        # 报警、视频上传和业务保存都是耗时操作，不能放在 response_lock 里，
+        # 语音提醒、视频上传和业务保存都是耗时操作，不能放在 response_lock 里，
         # 否则摄像头线程每帧读取识别文本时会被网络请求或音频加载卡住。
-        if response_text and "未知人员" in response_text:
-            threading.Thread(target=self._play_alarm, daemon=True, name="FaceAlarmThread").start()
+        self._maybe_emit_unknown_person_alert(response_text)
 
         if face_down_url:
             if should_save_video:
@@ -438,27 +513,36 @@ class FaceRecognitionSystem:
                     name="FaceVideoUploadThread",
                 ).start()
             else:
-                self.video_recorder.stop_recording()
+                self.video_recorder.discard()
                 threading.Thread(
                     target=self._save_face_to_storage,
                     args=(face_down_url, response_text, None),
                     daemon=True,
                     name="FaceStorageThread",
                 ).start()
+        else:
+            self.video_recorder.discard()
 
     def trigger_recognition(self, frame):
-        if self.api_busy:
-            return
         now = time.time()
-        if now < self._api_backoff_until:
-            return
-        if now - self._last_recognition_time < self._recognition_interval:
-            return
-        self._last_recognition_time = now
-        self.api_busy = True
+        with self._api_state_lock:
+            if self.api_busy:
+                return False
+            if now < self._api_backoff_until:
+                return False
+            if now - self._last_recognition_time < self._recognition_interval:
+                return False
+            self._last_recognition_time = now
+            self.api_busy = True
         # 开始录制视频
         self.video_recorder.start_recording()
-        threading.Thread(target=self._api_thread_task, args=(frame.copy(),), daemon=True).start()
+        threading.Thread(
+            target=self._api_thread_task,
+            args=(frame.copy(),),
+            daemon=True,
+            name="FaceActionApiThread",
+        ).start()
+        return True
 
     def draw_multiline_text_cv(self, img, text, position, font_size=30, color=(0, 255, 255)):
         if not text:
@@ -503,11 +587,38 @@ class VideoAgent:
         self.log_callback = log_callback
         vc = vision_config or {}
         self.preview_face_stride = max(1, int(vc.get("preview_face_detect_stride", 3)))
+        detect_fps = float(vc.get("preview_face_detect_fps", 0) or 0)
+        if detect_fps > 0:
+            self._preview_detect_interval = 1.0 / max(1.0, detect_fps)
+        else:
+            preview_fps = max(1.0, float(vc.get("preview_fps", 15)))
+            self._preview_detect_interval = self.preview_face_stride / preview_fps
         self._preview_frame_seq = 0
         self._cached_faces = None
+        self._cached_detect_frame_shape = None
+        self._last_preview_detect_at = 0.0
+        self._allow_action_without_face = bool(vc.get("action_recognition_without_face", True))
+        self._detect_busy = False
+        self._detect_lock = threading.Lock()
+        self._closed = False
+        self._state_gate_lock = threading.Lock()
+        self._active_category = ""
+        self._active_category_since = 0.0
+        self._pending_category = ""
+        self._pending_category_count = 0
+        self._pending_category_since = 0.0
+        self._pending_category_last_at = 0.0
+        self._state_transition_window = max(4.0, float(vc.get("state_transition_window_sec", 12.0)))
+        self._state_transition_min_gap = max(0.5, float(vc.get("state_transition_min_gap_sec", 1.0)))
+        self._default_state_confirmations = max(1, int(vc.get("state_transition_confirmations", 2)))
+        self._state_confirmations = {
+            "危险动作": max(1, int(vc.get("danger_action_confirmations", 1))),
+            "哭闹": max(1, int(vc.get("crying_confirmations", 1))),
+        }
         self.face_system = FaceRecognitionSystem(
             log_callback=self.log_msg,
             result_callback=self._handle_face_analysis_result,
+            alert_callback=self._handle_unknown_person_alert,
             vision_config=vc,
         )
         self.face_cascade = None if self.face_system.net is not None else self._load_face_cascade()
@@ -531,15 +642,78 @@ class VideoAgent:
 
     def _handle_face_analysis_result(self, event_data):
         """摄像头动作识别结果直接进入 LangGraph，保留原来的后端保存/轮询链路。"""
+        category = event_data.get("category", "")
+        if not self._should_publish_state_category(category):
+            return False
+
         event = {
-            "category": event_data.get("category", ""),
+            "category": category,
             "description": event_data.get("description", ""),
             "timestamp": event_data.get("detected_at", time.time()),
             "source": "camera_action_api",
             "image_url": event_data.get("image_url", ""),
+            "stable_confirmed": True,
         }
         self.redis_client.publish(LANGGRAPH_INPUT_CHANNEL, event)
         self.log(f"Published camera action event to LangGraph: {event}")
+        return True
+
+    def _required_confirmations_for_category(self, category: str) -> int:
+        return self._state_confirmations.get(category, self._default_state_confirmations)
+
+    def _should_publish_state_category(self, category: str) -> bool:
+        if not category:
+            return False
+
+        now = time.time()
+        with self._state_gate_lock:
+            if category == self._active_category:
+                self._pending_category = ""
+                self._pending_category_count = 0
+                self.log(f"状态保持为 [{category}]，不重复触发")
+                return False
+
+            required = self._required_confirmations_for_category(category)
+            if required <= 1:
+                self._active_category = category
+                self._active_category_since = now
+                self._pending_category = ""
+                self._pending_category_count = 0
+                return True
+
+            if category != self._pending_category or now - self._pending_category_since > self._state_transition_window:
+                self._pending_category = category
+                self._pending_category_count = 1
+                self._pending_category_since = now
+                self._pending_category_last_at = now
+                self.log(f"候选新状态 [{category}] 1/{required}，等待稳定确认")
+                return False
+
+            if now - self._pending_category_last_at < self._state_transition_min_gap:
+                self.log(f"候选新状态 [{category}] 间隔过短，等待下一帧确认")
+                return False
+
+            self._pending_category_count += 1
+            self._pending_category_last_at = now
+            if self._pending_category_count < required:
+                self.log(f"候选新状态 [{category}] {self._pending_category_count}/{required}，等待稳定确认")
+                return False
+
+            self._active_category = category
+            self._active_category_since = now
+            self._pending_category = ""
+            self._pending_category_count = 0
+            return True
+
+    def _handle_unknown_person_alert(self, alert_text: str, response_text: str):
+        command = {
+            "command": "play_text_to_speech",
+            "state_id": "unknown_person_alert",
+            "text": alert_text,
+            "tts_params": {"priority": "alert"},
+        }
+        self.redis_client.publish(SOOTHING_COMMANDS_CHANNEL, command)
+        self.log(f"Published unknown person voice alert: {response_text}")
 
     def _load_face_cascade(self):
         cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
@@ -584,27 +758,57 @@ class VideoAgent:
         with self.face_system.response_lock:
             return self.face_system.api_response
 
+    def _detect_faces_sync(self, frame):
+        faces = self.face_system.detect_faces(frame)
+        if faces is None:
+            if self.face_cascade is None:
+                faces = []
+            else:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                faces = self.face_cascade.detectMultiScale(gray, 1.1, 4)
+        return faces
+
+    def _detect_faces_worker(self, frame):
+        try:
+            faces = self._detect_faces_sync(frame)
+            with self._detect_lock:
+                self._cached_faces = faces
+                self._cached_detect_frame_shape = frame.shape[:2]
+            if not self._allow_action_without_face and faces is not None and len(faces) > 0:
+                self.face_system.trigger_recognition(frame)
+        except Exception as e:
+            self.log(f"预览人脸检测异常: {e}")
+        finally:
+            with self._detect_lock:
+                self._detect_busy = False
+
+    def _maybe_schedule_preview_detection(self, frame):
+        now = time.time()
+        with self._detect_lock:
+            if self._closed or self._detect_busy:
+                return
+            if now - self._last_preview_detect_at < self._preview_detect_interval:
+                return
+            self._detect_busy = True
+            self._last_preview_detect_at = now
+
+        threading.Thread(
+            target=self._detect_faces_worker,
+            args=(frame.copy(),),
+            daemon=True,
+            name="PreviewFaceDetectThread",
+        ).start()
+
     def process_frame(self, frame):
         # 添加帧到视频录制器（使用原始帧，不包含检测框）
         self.face_system.video_recorder.add_frame(frame)
 
         self._preview_frame_seq += 1
-        run_detect = (self._preview_frame_seq % self.preview_face_stride == 1) or (self._cached_faces is None)
-
-        if run_detect:
-            faces = self.face_system.detect_faces(frame)
-            if faces is None:
-                if self.face_cascade is None:
-                    faces = []
-                else:
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    faces = self.face_cascade.detectMultiScale(gray, 1.1, 4)
-            self._cached_faces = faces
-        else:
-            faces = self._cached_faces if self._cached_faces is not None else []
-
-        if faces is not None and len(faces) > 0 and run_detect:
+        if self._allow_action_without_face:
             self.face_system.trigger_recognition(frame)
+        self._maybe_schedule_preview_detection(frame)
+        with self._detect_lock:
+            faces = self._cached_faces if self._cached_faces is not None else []
 
         response = self.get_face_recognition_response()
         if response:
@@ -617,8 +821,10 @@ class VideoAgent:
 
     def cleanup(self):
         """清理资源"""
+        with self._detect_lock:
+            self._closed = True
         # 清理视频录制器
         if hasattr(self.face_system, 'video_recorder'):
-            self.face_system.video_recorder.stop_recording()
+            self.face_system.video_recorder.discard()
             self.face_system.video_recorder.cleanup()
         self.log("VideoAgent 资源已清理")
