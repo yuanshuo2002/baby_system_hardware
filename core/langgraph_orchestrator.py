@@ -179,6 +179,11 @@ class LangGraphOrchestrator:
 
         state_id = state.get("state_id", "")
         source = state.get("source", "unknown")
+        raw_event = state.get("raw_event", {})
+        if raw_event.get("force_dispatch"):
+            return state
+        if raw_event.get("same_state_retrigger"):
+            return state
         if source == "ui_simulation":
             return state
 
@@ -209,6 +214,9 @@ class LangGraphOrchestrator:
             return state
 
         source = state.get("source", "unknown")
+        raw_event = state.get("raw_event", {})
+        if raw_event.get("force_dispatch"):
+            return state
         if source == "ui_simulation" or source not in VISION_EVENT_SOURCES:
             return state
 
@@ -220,6 +228,9 @@ class LangGraphOrchestrator:
         if state_id == self._active_state_id:
             self._pending_state_id = ""
             self._pending_state_count = 0
+            if raw_event.get("same_state_retrigger"):
+                self._active_state_since = now
+                return state
             return {
                 **state,
                 "blocked_reason": f"{state.get('state_name', state_id)} 状态保持中，不重复触发",
@@ -274,7 +285,9 @@ class LangGraphOrchestrator:
             return state
 
         state_id = state.get("state_id", "")
+        state_name = state.get("state_name", state_id)
         source = state.get("source", "unknown")
+        raw_event = state.get("raw_event", {})
         audio_config = BabyStateConfig.get_audio_config(state_id)
         scene_environment = get_scene_environment(state_id)
         tts_params = scene_environment.get("tts_params", {})
@@ -292,6 +305,9 @@ class LangGraphOrchestrator:
                 "command": "play_text_to_speech",
                 "text": get_random_dialogue(state_id, fallback_text),
                 "state_id": state_id,
+                "state_name": state_name,
+                "source": source,
+                "category": raw_event.get("category", ""),
                 "scene_audio": scene_audio,
                 "tts_params": tts_params,
                 "audio_policy": audio_policy,
@@ -301,6 +317,9 @@ class LangGraphOrchestrator:
             command = {
                 "command": "play_white_noise",
                 "state_id": state_id,
+                "state_name": state_name,
+                "source": source,
+                "category": raw_event.get("category", ""),
                 "fallback_tts": audio_config.get("fallback_tts", ""),
                 "scene_audio": scene_audio,
                 "tts_params": tts_params,
@@ -311,6 +330,9 @@ class LangGraphOrchestrator:
             command = {
                 "command": "play_music",
                 "state_id": state_id,
+                "state_name": state_name,
+                "source": source,
+                "category": raw_event.get("category", ""),
                 "scene_audio": scene_audio,
                 "tts_params": tts_params,
                 "audio_policy": audio_policy,

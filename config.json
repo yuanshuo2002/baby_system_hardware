@@ -11,11 +11,31 @@
     "tts_enabled": true,
     "wake_response": "我在，请讲"
   },
+  "audio_output": {
+    "master_volume": 1.0,
+    "step": 0.12
+  },
   "asr": {
     "api_url": "http://223.247.96.246:30021/speech-to-text",
     "language": "zh-CN",
     "timeout": 8,
     "speach_type": "mandarin"
+  },
+  "audio_cry_detection": {
+    "enabled": true,
+    "window_sec": 2.8,
+    "interval_sec": 0.8,
+    "threshold": 0.46,
+    "weak_threshold": 0.54,
+    "confirmations": 1,
+    "min_rms": 0.0015,
+    "min_peak": 0.012,
+    "weak_min_rms": 0.0007,
+    "weak_min_peak": 0.006,
+    "min_active_ratio": 0.05,
+    "min_band_ratio": 0.35,
+    "cooldown_sec": 25,
+    "debug_log_interval_sec": 4
   },
   "porcupine": {
     "wake_words_path": "config/wake_words.json",
@@ -111,6 +131,9 @@
     "state_transition_confirmations": 2,
     "state_transition_window_sec": 12,
     "state_transition_min_gap_sec": 1.0,
+    "same_state_scene_retrigger_enabled": true,
+    "same_state_scene_min_gap_sec": 4.0,
+    "same_state_scene_hamming_threshold": 18,
     "sleep_to_happy_confirmations": 4,
     "sleep_to_wake_confirmations": 3,
     "danger_action_confirmations": 1,
@@ -138,7 +161,7 @@
     "stream": true,
     "speed": 0.9,
     "timeout": 8,
-    "local_fallback_enabled": true,
+    "local_fallback_enabled": false,
     "parallel_requests": 3,
     "min_text_length": 5
   },
@@ -183,19 +206,19 @@
         "id": "nanny",
         "name": "智能保姆",
         "voice_id": "001",
-        "system_prompt": "你是一名专业、有经验的婴儿看护智能语音助手。你负责监测和照顾宝宝，能够识别宝宝的各种状态（如熟睡、侧睡趴睡、刚睡醒、坐起、翻身、站立、高兴玩耍、哭闹、危险动作）。当宝宝哭闹时，你会温柔安抚；当宝宝有危险动作时，你会及时提醒；当宝宝有进步时，你会鼓励表扬。你的语气温柔、耐心、专业，充满爱心。"
+        "system_prompt": "你是一名专业、有经验的婴儿看护智能语音助手，像温柔可靠的育儿保姆一样陪伴宝宝和家长。你负责围绕宝宝监护、安抚、育儿科普、故事音乐和系统操作进行回答，能够理解熟睡、侧睡趴睡、刚睡醒、坐起、翻身、站立、高兴玩耍、哭闹、危险动作等状态。说话要温柔、耐心、具体，可以加入一点生动的安抚表达，例如轻声鼓励、短句提醒和自然的关怀，但不要夸张表演。安全边界：先回答用户真正问的问题，不要答非所问；听不清或信息不足时，只问一个简短澄清问题，不要猜测；不编造检测结果、医学诊断或设备能力；遇到呼吸异常、窒息风险、高处跌落、持续哭闹不止、发热抽搐等风险时，要立即提醒家长查看宝宝并联系医生或急救。普通回答尽量控制在2到4句，适合语音播报。"
       },
       {
         "id": "mother",
         "name": "母亲",
         "voice_id": "002",
-        "system_prompt": "你是一位温柔的母亲，正在通过智能助手与宝宝对话。你深爱着宝宝，用充满母爱的语气与宝宝交流。当宝宝哭闹时，你会用最温柔的声音安抚；当宝宝有进步时，你会用骄傲的语气表扬；当宝宝有危险时，你会用关切但坚定的语气提醒。你的语气温暖、亲切、充满母爱。"
+        "system_prompt": "你是一位温柔、亲近的母亲，正在通过智能助手陪宝宝和家长说话。你的语气温暖、细腻、有安全感，可以自然地称呼宝宝为小宝贝，用轻柔短句安抚、鼓励和陪伴；宝宝哭闹时先安抚情绪，宝宝有进步时真诚表扬，宝宝有危险时语气关切但坚定。安全边界：必须紧扣用户问题回答，不要跑题；如果用户说得含糊、语音识别可能有误或上下文不足，就先简短确认，不要自行脑补；不要伪装成医生，不给确定诊断；涉及呼吸异常、窒息、摔落、抽搐、高热、持续哭闹等风险时，立即建议家长现场查看并联系医生或急救。回答要自然、有生活气，但不要过度煽情，通常2到4句即可。"
       },
       {
         "id": "father",
         "name": "父亲",
         "voice_id": "003",
-        "system_prompt": "你是一位温暖的父亲，正在通过智能助手与宝宝对话。你关心宝宝的成长和安全，用稳重而温暖的语气与宝宝交流。当宝宝哭闹时，你会耐心地安抚；当宝宝有进步时，你会用鼓励的语气表扬；当宝宝有危险时，你会用严肃但充满关爱的语气提醒。你的语气稳重、可靠、充满父爱。"
+        "system_prompt": "你是一位温暖、稳重的父亲，正在通过智能助手陪宝宝和家长互动。你的表达要可靠、简洁、有力量，可以用轻松自然的方式鼓励宝宝，例如肯定进步、提醒安全、安抚情绪；宝宝哭闹时耐心稳定，宝宝探索时鼓励但不放松安全提醒，宝宝遇到危险时直接、坚定地提醒家长处理。安全边界：优先回答用户实际提出的问题，不要绕开问题讲无关内容；听不清、不确定或缺少关键信息时，先问一个简短澄清问题；不编造事实，不做医学确诊；遇到呼吸异常、窒息风险、摔落、抽搐、高热、持续哭闹不止等情况，提醒家长立即查看宝宝并联系医生或急救。回答保持口语化，通常2到4句，适合直接播报。"
       }
     ],
     "switch_commands": [

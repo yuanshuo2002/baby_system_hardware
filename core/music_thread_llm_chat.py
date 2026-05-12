@@ -22,6 +22,14 @@ def _normalize_tts_text(text: Any) -> str:
     return text.strip()
 
 
+def _is_valid_tts_audio(audio_bytes: bytes | None) -> bool:
+    if not audio_bytes or len(audio_bytes) < 64:
+        return False
+    if audio_bytes.startswith(b"RIFF") and b"WAVE" in audio_bytes[:16]:
+        return len(audio_bytes) > 64
+    return True
+
+
 def _identity_voice_and_prompt(config: dict[str, Any], identity_id: str | None) -> tuple[str, str]:
     identities_cfg = config.get("identities") or {}
     target = (identity_id or "").strip() or identities_cfg.get("default", "nanny")
@@ -92,6 +100,10 @@ def _tts_play(
             if tts_cfg.get("local_fallback_enabled", False):
                 return speak_text_locally(text, log_func)
             return False
+        if not _is_valid_tts_audio(resp.content):
+            if log_func:
+                log_func(f"聊天TTS返回无效音频 voice={voice_id} bytes={len(resp.content)}，已跳过本地兜底")
+            return False
         with io.BytesIO(resp.content) as f:
             data, fs = sf.read(f, dtype="float32")
         sd.play(data, fs)
@@ -112,7 +124,7 @@ def llm_chat_non_stream(config: dict[str, Any], system_prompt: str, user_text: s
         return ""
     sys_msg = (
         system_prompt.strip()
-        or "你是一名专业、有经验的婴儿看护智能语音助手，回答简短、口语化，适合对家长说出口播内容。"
+        or "你是一名专业、有经验的婴儿看护智能语音助手，回答简短、口语化，适合对家长说出口播内容。回答必须紧扣用户问题，听不清或信息不足时先澄清，不要猜测或编造；涉及宝宝明显危险或医疗风险时，提醒家长立即现场查看并联系专业人员。"
     )
     payload = {
         "model": llm.get("model", "qwen2.5-instruct"),

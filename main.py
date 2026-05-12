@@ -79,6 +79,7 @@ class BabyAgentSystem:
             tts_provider=None,
             config_path=self.config_path,
         )
+        self.voice_agent.set_output_identity(getattr(ui_app, "current_identity", "nanny"))
         self.voice_agent.set_user_audio_interrupt_callback(self._interrupt_direct_user_audio)
 
         self.notification_agent = NotificationAgent(self.redis_client, ui_app.log_msg)
@@ -132,6 +133,30 @@ class BabyAgentSystem:
         self.redis_client.publish(LANGGRAPH_INPUT_CHANNEL, event)
         self.ui_app.log_msg("[状态检测] 已交给 LangGraph 统一决策")
 
+    def _publish_audio_cry_event(self, event):
+        event = dict(event or {})
+        event.setdefault("event", "baby_crying_audio")
+        event.setdefault("state_id", "crying")
+        event.setdefault("category", "哭闹")
+        event.setdefault("source", "audio_cry_detector")
+        event.setdefault("stable_confirmed", True)
+        event.setdefault("force_dispatch", True)
+        event.setdefault("timestamp", time.time())
+        self.ui_app.log_msg(
+            f"[哭声监听] 检测到婴儿哭声，confidence={event.get('confidence', 'n/a')}，已交给 LangGraph"
+        )
+        self.redis_client.publish(LANGGRAPH_INPUT_CHANNEL, event)
+
+    def ensure_audio_cry_monitor(self):
+        assistant = getattr(self, "voice_assistant", None)
+        if not assistant:
+            self.ui_app.log_msg("[哭声监听] 语音助手未启动，无法单独开启哭声监听")
+            return False
+        ok = bool(assistant.ensure_audio_cry_monitor())
+        if ok:
+            self.ui_app.log_msg("[哭声监听] 已确认后台监听任务")
+        return ok
+
     def _setup_agent_subscriptions(self):
         self.redis_client.subscribe(VIDEO_ANOMALY_CHANNEL, self.video_agent.handle_anomaly_event)
         self.redis_client.subscribe(LANGGRAPH_INPUT_CHANNEL, self.orchestrator.handle_input_event)
@@ -179,9 +204,20 @@ class BabyAgentSystem:
     def _notify_ui_identity_from_verbal_voice(self, identity_id: str):
         """语音里切换身份时，反向同步界面按钮。"""
         try:
+            self.voice_agent.set_output_identity(identity_id)
+        except Exception:
+            pass
+        try:
             self.ui_app.after(0, lambda i=identity_id: self.ui_app.reflect_identity_choice_from_voice(i))
         except Exception:
             pass
+
+    def set_voice_identity(self, identity_id: str):
+        """同步 UI 身份到对话助手和被动状态播报 TTS。"""
+        self.voice_agent.set_output_identity(identity_id)
+        if self.voice_assistant:
+            self.voice_assistant.switch_identity(identity_id)
+        return True
 
     def start_voice_assistant(self):
         assistant = None
@@ -222,6 +258,7 @@ class BabyAgentSystem:
                     self.voice_agent.begin_user_task,
                     self.voice_agent.end_user_task,
                 ),
+                cry_event_callback=self._publish_audio_cry_event,
             )
 
             ui_id = self.ui_app.current_identity

@@ -2,33 +2,17 @@ import customtkinter as ctk
 import cv2
 import threading
 import time
-import math
 import sys
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 from datetime import datetime
 import os
-import traceback
 import json
-import hashlib
 import re
 import subprocess
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
-import aiohttp
-import requests
-import sounddevice as sd
-import soundfile as sf
-import io
 
-import torch
-from silero_vad import load_silero_vad
-from pvrecorder import PvRecorder
-
-from config.settings import SOOTHING_AUDIO_DIR, PARENT_VOICE_FILE
-from config.settings import VIDEO_ANOMALY_CHANNEL, SOOTHING_COMMANDS_CHANNEL, LANGGRAPH_INPUT_CHANNEL
+from config.settings import SOOTHING_COMMANDS_CHANNEL, LANGGRAPH_INPUT_CHANNEL
 from config.baby_state_config import BabyStateConfig
-from core.redis_client import RedisClient
 
 ctk.set_appearance_mode("Light")
 ctk.set_default_color_theme("blue")
@@ -339,20 +323,6 @@ class SmartCribApp(ctk.CTk):
         
         # 新增: 婴儿状态模拟按钮区域
         self._setup_baby_state_simulation_block()
-
-        # 保留原有的哭泣模拟按钮(暂时保留以兼容)
-        # self.simulate_crying_btn = ctk.CTkButton(
-        #     self.radar_frame,
-        #     text="🔊 模拟婴儿哭泣",
-        #     command=self._simulate_crying_event,
-        #     font=("Microsoft YaHei", 11, "bold"),
-        #     fg_color=ACCENT_COLOR,
-        #     hover_color="#FFEB85",
-        #     text_color=MAIN_TEXT,
-        #     corner_radius=8,
-        #     height=32,
-        # )
-        # self.simulate_crying_btn.pack(side="bottom", padx=15, pady=(5, 10))
 
     def _setup_voice_identity_block(self):
         self.voice_identity_frame = ctk.CTkFrame(
@@ -714,8 +684,13 @@ class SmartCribApp(ctk.CTk):
         def _update():
             try:
                 if self.winfo_exists():
+                    try:
+                        at_bottom = self.log_textbox.yview()[1] >= 0.98
+                    except Exception:
+                        at_bottom = True
                     self.log_textbox.insert("end", f"[{time_str}] {msg}\n")
-                    self.log_textbox.see("end")
+                    if at_bottom:
+                        self.log_textbox.see("end")
             except Exception:
                 pass
 
@@ -1208,6 +1183,10 @@ class SmartCribApp(ctk.CTk):
                 self.log_msg("语音助手正在启动中，跳过重复启动")
             else:
                 self.log_msg("语音助手已启动，跳过")
+                try:
+                    self._system.ensure_audio_cry_monitor()
+                except Exception as e:
+                    self.log_msg(f"[哭声监听] 确认后台任务失败: {e}")
             self.log_msg("✅ 监控已启动")
 
         else:
@@ -1588,8 +1567,14 @@ class SmartCribApp(ctk.CTk):
             else:
                 btn.configure(fg_color="transparent", text_color=SECONDARY_TEXT, border_width=1)
 
-        if hasattr(self, "_system") and self._system.voice_assistant:
-            self._system.voice_assistant.switch_identity(identity_id)
-            self.log_msg(f"[UI] 语音助手已切换到 {identity_names.get(identity_id)} 身份")
+        if hasattr(self, "_system"):
+            self._system.set_voice_identity(identity_id)
+            if self._system.voice_assistant:
+                self.log_msg(f"[UI] 语音助手已切换到 {identity_names.get(identity_id)} 身份")
+            else:
+                self.log_msg(
+                    f"[UI] 状态播报音色已切换到 {identity_names.get(identity_id, identity_id)}，"
+                    "语音助手稍后启动也会沿用该身份"
+                )
         else:
             self.log_msg(f"[UI] 语音助手未初始化，稍后启动将使用 {identity_names.get(identity_id, identity_id)} 身份")

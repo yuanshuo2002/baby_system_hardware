@@ -185,7 +185,20 @@ class FaceRecognitionSystem:
     def _classify_response_category(self, text):
         return classify_baby_state(text)
 
-    def _emit_analysis_result(self, response_text, face_down_url=""):
+    def _frame_scene_signature(self, frame):
+        """Return a tiny perceptual hash for same-state scene change detection."""
+        try:
+            small = cv2.resize(frame, (9, 8), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            diff = gray[:, 1:] > gray[:, :-1]
+            value = 0
+            for bit in diff.flatten():
+                value = (value << 1) | int(bool(bit))
+            return f"{value:016x}"
+        except Exception:
+            return ""
+
+    def _emit_analysis_result(self, response_text, face_down_url="", scene_signature=""):
         category = self._classify_response_category(response_text)
         if not category or not self.result_callback:
             return False
@@ -193,6 +206,7 @@ class FaceRecognitionSystem:
             "category": category,
             "description": response_text,
             "image_url": face_down_url,
+            "scene_signature": scene_signature,
             "detected_at": time.time(),
         }
         try:
@@ -446,6 +460,7 @@ class FaceRecognitionSystem:
                 (self._api_frame_max_width, max(1, int(frame.shape[0] * scale))),
                 interpolation=cv2.INTER_AREA,
             )
+        scene_signature = self._frame_scene_signature(frame)
         encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), self._api_jpeg_quality]
         ok, img_encoded = cv2.imencode(".jpg", frame, encode_param)
         if not ok:
@@ -488,7 +503,7 @@ class FaceRecognitionSystem:
         finally:
             self._set_api_busy(False)
 
-        event_accepted = self._emit_analysis_result(response_text, face_down_url)
+        event_accepted = self._emit_analysis_result(response_text, face_down_url, scene_signature)
         if not event_accepted and not self._is_unknown_person_positive(response_text):
             face_down_url = ""
             should_save_video = False
@@ -606,6 +621,13 @@ class VideoAgent:
         self._default_state_confirmations = max(1, int(vc.get("state_transition_confirmations", 2)))
         self._sleep_to_happy_confirmations = max(1, int(vc.get("sleep_to_happy_confirmations", 4)))
         self._sleep_to_wake_confirmations = max(1, int(vc.get("sleep_to_wake_confirmations", 3)))
+        self._active_scene_signature = ""
+        self._same_state_scene_retrigger_enabled = bool(vc.get("same_state_scene_retrigger_enabled", True))
+        self._same_state_scene_min_gap = max(1.0, float(vc.get("same_state_scene_min_gap_sec", 4.0)))
+        self._same_state_scene_hamming_threshold = max(
+            1,
+            int(vc.get("same_state_scene_hamming_threshold", 18)),
+        )
         self._state_confirmations = {
             "危险动作": max(1, int(vc.get("danger_action_confirmations", 1))),
             "哭闹": max(1, int(vc.get("crying_confirmations", 1))),
@@ -638,16 +660,21 @@ class VideoAgent:
     def _handle_face_analysis_result(self, event_data):
         """摄像头动作识别结果直接进入 LangGraph，保留原来的后端保存/轮询链路。"""
         category = event_data.get("category", "")
-        if not self._should_publish_state_category(category):
+        should_publish, same_state_retrigger = self._should_publish_state_category(category, event_data)
+        if not should_publish:
             return False
 
+        critical_state = category in ("危险动作", "哭闹")
         event = {
             "category": category,
             "description": event_data.get("description", ""),
             "timestamp": event_data.get("detected_at", time.time()),
             "source": "camera_action_api",
             "image_url": event_data.get("image_url", ""),
+            "scene_signature": event_data.get("scene_signature", ""),
             "stable_confirmed": True,
+            "force_dispatch": critical_state,
+            "same_state_retrigger": same_state_retrigger,
         }
         self.redis_client.publish(LANGGRAPH_INPUT_CHANNEL, event)
         self.log(f"Published camera action event to LangGraph: {event}")
@@ -664,25 +691,63 @@ class VideoAgent:
             return max(base, 2)
         return base
 
-    def _should_publish_state_category(self, category: str) -> bool:
-        if not category:
+    def _scene_signature_distance(self, left: str, right: str) -> int | None:
+        if not left or not right:
+            return None
+        try:
+            return (int(left, 16) ^ int(right, 16)).bit_count()
+        except Exception:
+            return None
+
+    def _same_state_scene_changed(self, scene_signature: str, now: float) -> bool:
+        if not self._same_state_scene_retrigger_enabled or not scene_signature:
+            return False
+        if not self._active_scene_signature:
+            self._active_scene_signature = scene_signature
             return False
 
+        distance = self._scene_signature_distance(self._active_scene_signature, scene_signature)
+        if distance is None:
+            return False
+        if distance < self._same_state_scene_hamming_threshold:
+            self._active_scene_signature = scene_signature
+            return False
+        if now - self._active_category_since < self._same_state_scene_min_gap:
+            self.log(
+                f"同状态画面变化明显 distance={distance}，但间隔过短，等待下一次确认"
+            )
+            return False
+        return True
+
+    def _set_active_category(self, category: str, now: float, scene_signature: str = ""):
+        self._active_category = category
+        self._active_category_since = now
+        self._active_scene_signature = scene_signature or self._active_scene_signature
+
+    def _should_publish_state_category(self, category: str, event_data=None) -> tuple[bool, bool]:
+        if not category:
+            return False, False
+
         now = time.time()
+        event_data = event_data or {}
+        scene_signature = str(event_data.get("scene_signature", "") or "")
         with self._state_gate_lock:
             if category == self._active_category:
                 self._pending_category = ""
                 self._pending_category_count = 0
+                if self._same_state_scene_changed(scene_signature, now):
+                    self._set_active_category(category, now, scene_signature)
+                    self.log(f"状态仍为 [{category}]，但画面主体/场景已变化，重新触发场景功能")
+                    return True, True
                 self.log(f"状态保持为 [{category}]，不重复触发")
-                return False
+                return False, False
 
             required = self._required_confirmations_for_category(category)
             if required <= 1:
-                self._active_category = category
-                self._active_category_since = now
+                self._set_active_category(category, now, scene_signature)
                 self._pending_category = ""
                 self._pending_category_count = 0
-                return True
+                return True, False
 
             if category != self._pending_category or now - self._pending_category_since > self._state_transition_window:
                 self._pending_category = category
@@ -690,23 +755,22 @@ class VideoAgent:
                 self._pending_category_since = now
                 self._pending_category_last_at = now
                 self.log(f"候选新状态 [{category}] 1/{required}，等待稳定确认")
-                return False
+                return False, False
 
             if now - self._pending_category_last_at < self._state_transition_min_gap:
                 self.log(f"候选新状态 [{category}] 间隔过短，等待下一帧确认")
-                return False
+                return False, False
 
             self._pending_category_count += 1
             self._pending_category_last_at = now
             if self._pending_category_count < required:
                 self.log(f"候选新状态 [{category}] {self._pending_category_count}/{required}，等待稳定确认")
-                return False
+                return False, False
 
-            self._active_category = category
-            self._active_category_since = now
+            self._set_active_category(category, now, scene_signature)
             self._pending_category = ""
             self._pending_category_count = 0
-            return True
+            return True, False
 
     def _handle_unknown_person_alert(self, alert_text: str, response_text: str):
         command = {
