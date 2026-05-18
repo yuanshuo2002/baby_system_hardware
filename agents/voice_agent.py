@@ -13,7 +13,6 @@ from PIL import Image, ImageDraw, ImageFont
 import hashlib
 import re
 import json
-import unicodedata
 from typing import Any, Callable
 from importlib import resources
 from pathlib import Path
@@ -29,6 +28,20 @@ from config.settings import SOOTHING_AUDIO_DIR, PARENT_VOICE_FILE
 from config.settings import SOOTHING_COMMANDS_CHANNEL
 from config.baby_state_config import BabyStateConfig
 from core.local_tts import speak_text_locally
+from services.audio import (
+    ASRService,
+    DialogueService,
+    MicMonitor,
+    PlaybackReferenceBuffer,
+    build_audio_cry_event,
+    is_valid_tts_audio,
+    load_compatible_vad_model,
+    normalize_tts_text,
+    normalized_cross_correlation,
+    resample_linear,
+    WakeWordMatcher,
+    load_wake_words,
+)
 
 SUPPORTED_PASSIVE_AUDIO_EXT = frozenset({".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"})
 STATE_ID_TO_MANIFEST_SCENE = {
@@ -59,290 +72,6 @@ VOICE_STATE_AUDIO_POLICIES = {
 }
 
 
-class VadModelAdapter:
-    def __init__(self, model):
-        self.model = model
-
-    def eval(self):
-        if hasattr(self.model, "eval"):
-            self.model.eval()
-        return self
-
-    def __call__(self, audio, sample_rate):
-        return self.model(audio, sample_rate)
-
-
-def load_compatible_vad_model():
-    try:
-        return VadModelAdapter(load_silero_vad())
-    except Exception as jit_error:
-        data_dir = resources.files("silero_vad.data")
-        onnx_candidates = [
-            data_dir.joinpath("silero_vad_op18_ifless.onnx"),
-            data_dir.joinpath("silero_vad.onnx"),
-            data_dir.joinpath("silero_vad_16k_op15.onnx"),
-        ]
-        for model_path in onnx_candidates:
-            if model_path.exists():
-                return VadModelAdapter(OnnxWrapper(str(model_path), force_onnx_cpu=True))
-        raise RuntimeError(f"无法加载 Silero VAD 模型，JIT失败: {jit_error}")
-
-
-class PlaybackReferenceBuffer:
-    def __init__(self, sample_rate=16000, max_seconds=10):
-        self.sample_rate = sample_rate
-        self._buf_size = int(sample_rate * max_seconds)
-        self._buf = np.zeros(self._buf_size, dtype=np.float32)
-        self._w = 0
-        self._lock = threading.Lock()
-
-    def write(self, x: np.ndarray):
-        if x is None or x.size == 0:
-            return
-        try:
-            x = np.asarray(x, dtype=np.float32).flatten()
-            if x.size == 0:
-                return
-            with self._lock:
-                n = x.size
-                w = self._w
-                end = w + n
-                if end <= self._buf_size:
-                    self._buf[w:end] = x[:end - w]
-                else:
-                    first = self._buf_size - w
-                    self._buf[w:] = x[:first]
-                    self._buf[:end % self._buf_size] = x[first:]
-                self._w = end % self._buf_size
-        except Exception:
-            pass
-
-    def read_lagged(self, n_samples: int, lag_samples: int) -> np.ndarray:
-        try:
-            n_samples = int(max(1, min(n_samples, self._buf_size)))
-            lag_samples = int(max(0, min(lag_samples, self._buf_size - 1)))
-            with self._lock:
-                w = self._w
-                end = (w - lag_samples) % self._buf_size
-                start = (end - n_samples) % self._buf_size
-                if start < end:
-                    return self._buf[start:end].copy()
-                else:
-                    return np.concatenate([self._buf[start:], self._buf[:end]]).copy()
-        except Exception:
-            return np.zeros(n_samples, dtype=np.float32)
-
-
-def resample_linear(x: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
-    x = np.asarray(x, dtype=np.float32).flatten()
-    if x.size == 0 or src_sr == dst_sr:
-        return x
-    ratio = dst_sr / float(src_sr)
-    n_out = int(round(x.size * ratio))
-    if n_out <= 1:
-        return np.zeros((0,), dtype=np.float32)
-    xp = np.linspace(0.0, 1.0, num=x.size, endpoint=True)
-    fp = x
-    xq = np.linspace(0.0, 1.0, num=n_out, endpoint=True)
-    y = np.interp(xq, xp, fp).astype(np.float32)
-    return y
-
-
-def normalize_tts_text(text: Any) -> str:
-    """Only remove invisible/control characters before sending text to TTS."""
-    text = unicodedata.normalize("NFC", str(text or "")).replace("\u3000", " ")
-    text = re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff]", "", text)
-    text = "".join(ch for ch in text if ch in "\n\t" or unicodedata.category(ch)[0] != "C")
-    return text.strip()
-
-
-def is_valid_tts_audio(audio_bytes: bytes | None) -> bool:
-    if not audio_bytes or len(audio_bytes) < 64:
-        return False
-    if audio_bytes.startswith(b"RIFF") and b"WAVE" in audio_bytes[:16]:
-        return len(audio_bytes) > 64
-    return True
-
-
-def normalized_cross_correlation(a: np.ndarray, b: np.ndarray) -> float:
-    a = np.asarray(a, dtype=np.float32).flatten()
-    b = np.asarray(b, dtype=np.float32).flatten()
-    n = min(a.size, b.size)
-    if n <= 16:
-        return 0.0
-    a = a[-n:]
-    b = b[-n:]
-    a = a - float(np.mean(a))
-    b = b - float(np.mean(b))
-    denom = float(np.linalg.norm(a) * np.linalg.norm(b) + 1e-8)
-    if denom <= 1e-8:
-        return 0.0
-    return float(np.dot(a, b) / denom)
-
-
-class MicMonitor:
-    def __init__(self, device_index: int, assistant, frame_length=512, max_seconds=20):
-        self.device_index = device_index
-        self.frame_length = frame_length
-        self.assistant = assistant
-
-        self.sample_rate = 16000
-        self._running = False
-        self._thread = None
-        self._recorder = None
-        self._vad_frame_counter = 0
-        self._state_lock = threading.RLock()
-        self._last_frame_time = 0.0
-        self._frames_written = 0
-        self._start_error = ""
-
-        self._buf_lock = threading.Lock()
-        self._buf = np.zeros(int(self.sample_rate * max_seconds), dtype=np.float32)
-        self._buf_w = 0
-        self._buf_size = self._buf.shape[0]
-
-    def start(self):
-        with self._state_lock:
-            if self._running:
-                return True
-            self._start_error = ""
-            try:
-                self._recorder = PvRecorder(device_index=self.device_index, frame_length=self.frame_length)
-                self._recorder.start()
-            except Exception as e:
-                self._running = False
-                self._start_error = str(e)
-                self._close_recorder()
-                self.assistant.log(f"麦克风启动失败，稍后重试: {e}")
-                return False
-            self._running = True
-
-        def run():
-            try:
-                while self._running:
-                    try:
-                        recorder = self._recorder
-                        if recorder is None:
-                            time.sleep(0.02)
-                            continue
-                        frame = recorder.read()
-                        audio_i16 = np.asarray(frame, dtype=np.int16)
-                        audio_f32 = audio_i16.astype(np.float32) / 32768.0
-
-                        self.assistant._latest_mic_frame = audio_f32
-                        do_vad = True
-                        if (
-                            getattr(self.assistant, "is_speaking", False)
-                            and self.assistant.interruption_enabled
-                            and not self.assistant._playing_interrupt_prompt
-                        ):
-                            stride = max(1, int(getattr(self.assistant, "_mic_vad_stride", 2)))
-                            self._vad_frame_counter += 1
-                            if self._vad_frame_counter % stride != 0:
-                                do_vad = False
-                        else:
-                            self._vad_frame_counter = 0
-
-                        if do_vad:
-                            self.assistant._silero_vad_process(audio_f32)
-                        self._write_ring(audio_f32)
-                    except Exception as e:
-                        if self._running:
-                            self.assistant.log(f"MicMonitor 单帧异常: {e}")
-                            time.sleep(0.02)
-            except Exception as e:
-                self.assistant.log(f"MicMonitor 错误: {e}")
-            finally:
-                self._running = False
-                self._close_recorder()
-
-        self._thread = threading.Thread(target=run, daemon=True, name="MicMonitor")
-        self._thread.start()
-        return True
-
-    def stop(self):
-        with self._state_lock:
-            self._running = False
-            self._close_recorder()
-        thread = self._thread
-        if thread and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=1.0)
-        self._thread = None
-
-    def _close_recorder(self):
-        recorder = self._recorder
-        self._recorder = None
-        if recorder:
-            try:
-                recorder.stop()
-            except Exception:
-                pass
-            try:
-                recorder.delete()
-            except Exception:
-                pass
-
-    def is_running(self) -> bool:
-        return bool(self._running and self._recorder is not None)
-
-    @property
-    def frames_written(self) -> int:
-        with self._buf_lock:
-            return int(self._frames_written)
-
-    def last_frame_age(self) -> float:
-        with self._buf_lock:
-            last = self._last_frame_time
-        if not last:
-            return float("inf")
-        return time.time() - last
-
-    def _write_ring(self, x: np.ndarray):
-        x = np.asarray(x, dtype=np.float32).flatten()
-        n = x.shape[0]
-        if n <= 0:
-            return
-        with self._buf_lock:
-            w = self._buf_w
-            end = w + n
-            if end <= self._buf_size:
-                self._buf[w:end] = x
-            else:
-                first = self._buf_size - w
-                self._buf[w:] = x[:first]
-                self._buf[:end % self._buf_size] = x[first:]
-            self._buf_w = end % self._buf_size
-            self._frames_written += n
-            self._last_frame_time = time.time()
-
-    def read_last_seconds(self, seconds: float) -> np.ndarray:
-        n = int(self.sample_rate * seconds)
-        n = max(1, min(n, self._buf_size))
-        with self._buf_lock:
-            w = self._buf_w
-            start = (w - n) % self._buf_size
-            if start < w:
-                return self._buf[start:w].copy()
-            else:
-                return np.concatenate([self._buf[start:], self._buf[:w]]).copy()
-
-    def read_since(self, frame_cursor: int, max_seconds: float = 0.5) -> tuple[np.ndarray, int]:
-        with self._buf_lock:
-            current = int(self._frames_written)
-            available = current - int(frame_cursor)
-            if available <= 0:
-                return np.zeros((0,), dtype=np.float32), current
-            max_samples = int(max(1, self.sample_rate * max_seconds))
-            n = max(1, min(available, max_samples, self._buf_size))
-            w = self._buf_w
-            start = (w - n) % self._buf_size
-            if start < w:
-                chunk = self._buf[start:w].copy()
-            else:
-                chunk = np.concatenate([self._buf[start:], self._buf[:w]]).copy()
-            return chunk, current
-
-
 class IntegratedVoiceAssistant:
     def __init__(
         self,
@@ -368,6 +97,8 @@ class IntegratedVoiceAssistant:
         self.identity_switch_notify = identity_switch_notify
         self.user_task_hooks = user_task_hooks
         self.cry_event_callback = cry_event_callback
+        self.asr_service = ASRService(self)
+        self.dialogue_service = DialogueService(self)
         self.running_flag = False
 
         self.config_path = config_path
@@ -378,6 +109,12 @@ class IntegratedVoiceAssistant:
         self.asr_config = self.config["asr"]
         self.tts_config = self.config["tts"]
         self.wake_words = self._load_wake_words()
+        self.wake_matcher = WakeWordMatcher(
+            self.wake_words,
+            max_prefix_chars=int(self.voice_config.get("wake_max_prefix_chars", 4)),
+            fuzzy_distance=int(self.voice_config.get("wake_fuzzy_distance", 1)),
+        )
+        self.wake_debug_log_text = bool(self.voice_config.get("wake_debug_log_text", True))
 
         self.asr_api_url = self.asr_config["api_url"]
         iflytek_cfg = self.config.get("iflytek", {})
@@ -737,62 +474,44 @@ class IntegratedVoiceAssistant:
         if not text:
             return False
 
-        text_stripped = text.strip()
-
-        if not text_stripped:
-            return False
-
-        return bool(self._extract_after_wake_word(text_stripped) is not None)
+        return bool(self._match_wake_word(text).matched)
 
     def _load_wake_words(self):
-        words = [self.voice_config.get("wake_word", "小宝助手")]
         try:
-            porcupine_cfg = self.config.get("porcupine", {})
-            wake_words_path = porcupine_cfg.get("wake_words_path", "config/wake_words.json")
-            config_dir = os.path.dirname(os.path.abspath(self.config_path))
-            wake_words_file = os.path.join(config_dir, wake_words_path)
-            if os.path.exists(wake_words_file):
-                with open(wake_words_file, "r", encoding="utf-8") as f:
-                    wake_words = json.load(f)
-                words.extend(wake_words.get("aliases", []))
-                primary = wake_words.get("primary")
-                if primary:
-                    words.append(primary)
+            return load_wake_words(self.config_path, self.voice_config)
         except Exception as e:
             self.log(f"读取唤醒词别名失败，使用默认唤醒词: {e}")
+            return [self.voice_config.get("wake_word", "小宝助手")]
 
-        seen = set()
-        result = []
-        for word in words:
-            word = str(word or "").strip()
-            if word and word not in seen:
-                seen.add(word)
-                result.append(word)
-        return result or ["小宝助手"]
+    def _match_wake_word(self, text: str):
+        matcher = getattr(self, "wake_matcher", None)
+        if matcher is None:
+            matcher = WakeWordMatcher(self.wake_words)
+            self.wake_matcher = matcher
+        return matcher.match(text or "")
+
+    def _safe_wake_log_text(self, text: str, max_len: int = 40) -> str:
+        if not self.wake_debug_log_text:
+            return ""
+        text = re.sub(r"\s+", " ", str(text or "")).strip()
+        if len(text) > max_len:
+            return text[:max_len] + "..."
+        return text
+
+    def _wake_log_fields(self, text: str, match=None) -> dict[str, Any]:
+        fields: dict[str, Any] = {"text_len": len(text or "")}
+        if not self.wake_debug_log_text:
+            return fields
+        if match is None:
+            match = self._match_wake_word(text)
+        fields["asr_text"] = self._safe_wake_log_text(text)
+        fields["normalized"] = self._safe_wake_log_text(getattr(match, "normalized_text", ""), 48)
+        fields["reason"] = getattr(match, "reason", "")
+        return fields
 
     def _extract_after_wake_word(self, text: str) -> str | None:
-        text_stripped = (text or "").strip()
-        if not text_stripped:
-            return None
-
-        for wake_word in self.wake_words:
-            if wake_word not in text_stripped:
-                continue
-            words = text_stripped.split()
-            if len(words) <= 3:
-                if wake_word == text_stripped or wake_word in words[:2]:
-                    return text_stripped.replace(wake_word, "", 1).strip(" ，,。.!！")
-
-            text_lower = text_stripped.lower()
-            wake_word_lower = wake_word.lower()
-            if text_lower.startswith(wake_word_lower) or f" {wake_word_lower}" in text_lower:
-                idx = text_lower.find(wake_word_lower)
-                return text_stripped[idx + len(wake_word):].strip(" ，,。.!！")
-
-            if len(text_stripped) <= len(wake_word) + 4:
-                return text_stripped.replace(wake_word, "", 1).strip(" ，,。.!！")
-
-        return None
+        match = self._match_wake_word(text)
+        return match.command if match.matched else None
 
     def _direct_user_task_kind(self, text: str) -> str:
         command = text or ""
@@ -2338,12 +2057,20 @@ class IntegratedVoiceAssistant:
                             self.log("本地检测到唤醒词！")
                             self._log_voice_latency(trace, "local_wake_candidate")
                             text = await self.loop.run_in_executor(self.io_executor, lambda: self.transcribe_audio(audio, trace=trace))
-                            wake_command = self._extract_after_wake_word(text)
-                            if wake_command is None:
+                            wake_match = self._match_wake_word(text)
+                            wake_command = wake_match.command if wake_match.matched else None
+                            if not wake_match.matched:
                                 self.log("本地唤醒候选未通过 ASR 唤醒词确认，已忽略")
-                                self._log_voice_latency(trace, "wake_rejected_by_asr", text_len=len(text or ""))
+                                self._log_voice_latency(trace, "wake_rejected_by_asr", **self._wake_log_fields(text, wake_match))
                                 continue
-                            self._log_voice_latency(trace, "wake_confirmed", command_len=len(wake_command or ""))
+                            self._log_voice_latency(
+                                trace,
+                                "wake_confirmed",
+                                command_len=len(wake_command or ""),
+                                wake_word=wake_match.wake_word,
+                                match=wake_match.reason,
+                                distance=wake_match.distance,
+                            )
                             if wake_command and await self._try_handle_direct_command(wake_command, trace=trace):
                                 self.log("本地唤醒后识别到直接语音指令，已执行")
                                 continue
@@ -2352,17 +2079,25 @@ class IntegratedVoiceAssistant:
                         else:
                             # 如果本地检测失败，再使用ASR进行检测
                             text = await self.loop.run_in_executor(self.io_executor, lambda: self.transcribe_audio(audio, trace=trace))
-                            wake_command = self._extract_after_wake_word(text)
-                            if wake_command is not None:
+                            wake_match = self._match_wake_word(text)
+                            wake_command = wake_match.command if wake_match.matched else None
+                            if wake_match.matched:
                                 self.log("ASR检测到唤醒词！")
-                                self._log_voice_latency(trace, "wake_confirmed", command_len=len(wake_command or ""))
+                                self._log_voice_latency(
+                                    trace,
+                                    "wake_confirmed",
+                                    command_len=len(wake_command or ""),
+                                    wake_word=wake_match.wake_word,
+                                    match=wake_match.reason,
+                                    distance=wake_match.distance,
+                                )
                                 if wake_command and await self._try_handle_direct_command(wake_command, trace=trace):
                                     self.log("唤醒词后识别到直接语音指令，已执行")
                                     continue
                                 self.in_conversation = True
                                 await self.speak_async(self.voice_config["wake_response"], trace=trace)
                             else:
-                                self._log_voice_latency(trace, "wake_not_matched", text_len=len(text or ""))
+                                self._log_voice_latency(trace, "wake_not_matched", **self._wake_log_fields(text, wake_match))
 
             except Exception as e:
                 import traceback
@@ -2490,18 +2225,11 @@ class IntegratedVoiceAssistant:
 
                 self._audio_cry_candidate_count = 0
                 self._audio_cry_last_event_at = now
-                event = {
-                    "event": "baby_crying_audio",
-                    "state_id": "crying",
-                    "category": "哭闹",
-                    "source": "audio_cry_detector",
-                    "description": "麦克风检测到婴儿哭声",
-                    "stable_confirmed": True,
-                    "force_dispatch": True,
-                    "timestamp": now,
-                    **result.to_event_metadata(),
-                    "cry_gate": decision.mode,
-                }
+                event = build_audio_cry_event(
+                    timestamp=now,
+                    metadata=result.to_event_metadata(),
+                    cry_gate=decision.mode,
+                )
                 self.log(f"[哭声监听] 已触发哭闹状态: confidence={result.confidence:.3f}")
                 try:
                     self.cry_event_callback(event)
@@ -3326,7 +3054,7 @@ class VoiceAgent:
     def _ensure_music_manifest(self):
         if self._music_manifest_cached is not None:
             return self._music_manifest_cached
-        from scripts.human_voice_command import CloudMusicClient, MusicManifest
+        from services.music import CloudMusicClient, MusicManifest
 
         project_root = Path(__file__).resolve().parents[1]
         try:
@@ -3434,7 +3162,7 @@ class VoiceAgent:
         return True, "已切换曲目"
 
     def play_passive_scene(self, scene: str, index: int | None = None) -> tuple[bool, str]:
-        from scripts.human_voice_command import scene_label
+        from services.music import scene_label
 
         self.release_scene_audio_priority()
         manifest = self._ensure_music_manifest()
@@ -3505,3 +3233,4 @@ class VoiceAgent:
 
         self.play_thread = threading.Thread(target=play, daemon=True)
         self.play_thread.start()
+

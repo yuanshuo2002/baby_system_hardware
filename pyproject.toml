@@ -1,0 +1,49 @@
+[project]
+name = "baby-agent-system"
+version = "0.1.0"
+description = "Baby Agent System desktop and Raspberry Pi runtime"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    # Core runtime. Direct dependencies are pinned to keep uv sync stable.
+    "customtkinter==5.2.2",
+    "redis==7.4.0",
+    "numpy==2.4.4",
+    "opencv-python==4.13.0.92",
+    "Pillow==12.2.0",
+    "requests==2.33.1",
+    # Audio capture and playback
+    "sounddevice==0.5.5",
+    "soundfile==0.13.1",
+    "pvrecorder==1.2.7",
+    "python-vlc==3.0.21203",
+    "torch==2.11.0",
+    "pygame==2.6.1",
+    "pyttsx3==2.99",
+    # Voice VAD / ONNX
+    "silero-vad==6.2.1",
+    "onnxruntime==1.25.0",
+    # Async HTTP
+    "aiohttp==3.13.5",
+    # LangGraph orchestration
+    "langchain==1.2.15",
+    "langchain-openai==1.2.1",
+    "langgraph==1.1.9",
+    # Other runtime dependencies
+    "python-dateutil==2.9.0.post0",
+    "openai==2.36.0",
+    "websocket-client==1.9.0",
+    # iFlytek HTTP SDK
+    "xfyunsdkspeech==0.0.4",
+    # Spreadsheet conversion scripts
+    "pandas==3.0.3",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.0.3",
+]
+
+[tool.uv]
+package = false
+cache-dir = "cache/runtime/uv"

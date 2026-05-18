@@ -12,24 +12,17 @@ import argparse
 import sys
 from pathlib import Path
 
-import json
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from core.env_loader import load_project_env
 from core.iflytek_ws_asr import transcribe_wav_bytes_with_config
+from core.script_runtime_config import get_config_path, load_project_config
 
 load_project_env(PROJECT_ROOT)
 
-DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
-
-
-def load_json(path: Path) -> dict:
-    with path.open("r", encoding="utf-8") as f:
-        return json.load(f)
-
+DEFAULT_CONFIG_PATH = get_config_path(PROJECT_ROOT)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="科大讯飞方言听写 → 文本（与主程序同源 WS 实现）")
@@ -40,7 +33,7 @@ def main() -> None:
     parser.add_argument("--vad-eos", type=int, default=0, help="覆盖 config 中 vad_eos_ms，0 表示不覆盖")
     args = parser.parse_args()
 
-    config = load_json(Path(args.config))
+    config = load_project_config(PROJECT_ROOT, Path(args.config))
     iflytek_cfg = config.setdefault("iflytek", {})
     if args.vad_eos and args.vad_eos > 0:
         iflytek_cfg["vad_eos_ms"] = args.vad_eos

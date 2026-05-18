@@ -11,7 +11,6 @@ sounddevice>=0.4.6
 soundfile>=0.12.1
 pvrecorder>=1.2.0
 python-vlc>=3.0.0
-pvporcupine>=3.0.0
 torch>=2.0.0
 pygame>=2.5.0
 pyttsx3>=2.90

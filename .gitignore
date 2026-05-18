@@ -6,3 +6,7 @@ cache/
 *.pyc
 face_video_*.mp4
 output_test.wav
+logs/
+.venv_windows_backup_*/
+*.log
+*.pid

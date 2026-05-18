@@ -180,9 +180,6 @@ music_manifest.json
 ### 唤醒词
 
 - `config/wake_words.json`：唤醒词配置。
-- `keywords/`：Porcupine 自定义唤醒词 `.ppn` 文件目录。
-
-树莓派上使用 Porcupine 时，需要确保 `.ppn` 文件平台匹配 Linux/Raspberry Pi。
 
 ### 缓存和临时文件
 
@@ -208,11 +205,10 @@ config/
   dialogues_config.json     # 状态、台词、环境音和 TTS 参数总配置
   scene_environment.py      # 情景环境调度函数
 scripts/
-  human_voice_command.py    # 语音唤醒、主动音乐控制、故事生成
+  human_voice_command.py    # 语音听写、主动音乐控制、故事生成
   music_manager_ui.py       # 本地音乐管理界面
 soothing_audio/             # 被动情景音效
 music/                      # 主动播放音乐库
-keywords/                   # Porcupine 唤醒词文件
 main.py                     # 主程序入口
 setup.sh                    # Ubuntu / 树莓派安装脚本
 run_raspberry_pi.sh         # 树莓派启动脚本

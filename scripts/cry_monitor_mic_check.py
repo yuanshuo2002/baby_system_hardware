@@ -13,12 +13,21 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from core.env_loader import load_project_env
 from core.cry_sound_detector import (
     DEFAULT_SAMPLE_RATE,
     CrySoundGateConfig,
     detect_cry_sound,
     evaluate_cry_sound_candidate,
 )
+from core.script_runtime_config import (
+    configured_device_index,
+    configured_frame_length,
+    load_project_config,
+    script_defaults,
+)
+
+load_project_env(PROJECT_ROOT)
 
 
 def list_devices() -> int:
@@ -106,23 +115,28 @@ def _print_result(prefix: str, passed: bool, result, gates: dict[str, bool], arg
 
 
 def main() -> int:
+    config = load_project_config(PROJECT_ROOT)
+    cry_cfg = config.get("audio_cry_detection") or {}
+    check_cfg = script_defaults(config, "cry_monitor_mic_check")
+    save_default = check_cfg.get("save_path") or None
+
     parser = argparse.ArgumentParser(
         description="Capture the same microphone input used by the app and score baby-cry detection."
     )
     parser.add_argument("--list-devices", action="store_true", help="List available PvRecorder input devices.")
-    parser.add_argument("--device-index", type=int, default=-1, help="PvRecorder device index. Default: -1.")
-    parser.add_argument("--seconds", type=float, default=6.0, help="Capture duration in seconds.")
-    parser.add_argument("--frame-length", type=int, default=512, help="PvRecorder frame length.")
-    parser.add_argument("--threshold", type=float, default=0.46, help="Cry confidence threshold.")
-    parser.add_argument("--weak-threshold", type=float, default=0.54, help="Cry threshold for quieter but clearer cry-band audio.")
-    parser.add_argument("--min-rms", type=float, default=0.0015, help="Minimum RMS gate.")
-    parser.add_argument("--min-peak", type=float, default=0.012, help="Minimum peak gate.")
-    parser.add_argument("--weak-min-rms", type=float, default=0.0007, help="Lower RMS gate for quieter cry-band audio.")
-    parser.add_argument("--weak-min-peak", type=float, default=0.006, help="Lower peak gate for quieter cry-band audio.")
-    parser.add_argument("--min-active", type=float, default=0.05, help="Minimum active-frame ratio gate.")
-    parser.add_argument("--min-band", type=float, default=0.35, help="Minimum cry-band ratio gate.")
-    parser.add_argument("--segment-sec", type=float, default=0.0, help="Print segmented results using this window size.")
-    parser.add_argument("--save", type=Path, default=None, help="Optional path to save captured WAV.")
+    parser.add_argument("--device-index", type=int, default=configured_device_index(config, "cry_monitor_mic_check"), help="PvRecorder device index.")
+    parser.add_argument("--seconds", type=float, default=float(check_cfg.get("seconds", 6.0)), help="Capture duration in seconds.")
+    parser.add_argument("--frame-length", type=int, default=configured_frame_length(config, "cry_monitor_mic_check"), help="PvRecorder frame length.")
+    parser.add_argument("--threshold", type=float, default=float(cry_cfg.get("threshold", 0.46)), help="Cry confidence threshold.")
+    parser.add_argument("--weak-threshold", type=float, default=float(cry_cfg.get("weak_threshold", 0.54)), help="Cry threshold for quieter but clearer cry-band audio.")
+    parser.add_argument("--min-rms", type=float, default=float(cry_cfg.get("min_rms", 0.0015)), help="Minimum RMS gate.")
+    parser.add_argument("--min-peak", type=float, default=float(cry_cfg.get("min_peak", 0.012)), help="Minimum peak gate.")
+    parser.add_argument("--weak-min-rms", type=float, default=float(cry_cfg.get("weak_min_rms", 0.0007)), help="Lower RMS gate for quieter cry-band audio.")
+    parser.add_argument("--weak-min-peak", type=float, default=float(cry_cfg.get("weak_min_peak", 0.006)), help="Lower peak gate for quieter cry-band audio.")
+    parser.add_argument("--min-active", type=float, default=float(cry_cfg.get("min_active_ratio", 0.05)), help="Minimum active-frame ratio gate.")
+    parser.add_argument("--min-band", type=float, default=float(cry_cfg.get("min_band_ratio", 0.35)), help="Minimum cry-band ratio gate.")
+    parser.add_argument("--segment-sec", type=float, default=float(check_cfg.get("segment_sec", 0.0)), help="Print segmented results using this window size.")
+    parser.add_argument("--save", type=Path, default=Path(save_default) if save_default else None, help="Optional path to save captured WAV.")
     args = parser.parse_args()
 
     if args.list_devices:

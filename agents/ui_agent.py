@@ -5,7 +5,6 @@ import time
 import sys
 from PIL import Image
 from datetime import datetime
-import os
 import json
 import re
 import subprocess
@@ -13,6 +12,9 @@ from pathlib import Path
 
 from config.settings import SOOTHING_COMMANDS_CHANNEL, LANGGRAPH_INPUT_CHANNEL
 from config.baby_state_config import BabyStateConfig
+from contracts import BabyStateEvent, SoothingCommand
+from services.vision.camera_device import CameraOpenConfig, open_camera_capture
+from ui.vision_panel import VisionPanelStyles, VisionPanelUpdater
 
 ctk.set_appearance_mode("Light")
 ctk.set_default_color_theme("blue")
@@ -60,17 +62,23 @@ class SmartCribApp(ctk.CTk):
         self._video_thread = None
         self._video_cap_lock = threading.Lock()
         self._video_capture_opening = False
-        self._video_camera_index = 0
+        self._video_camera_config = CameraOpenConfig()
         self._video_width = 640
         self._video_height = 480
-        self._video_target_fps = 20
+        self._video_target_fps = 10
         self._video_last_perf_log = 0.0
         self._video_slow_frames = 0
         self._video_frames_seen = 0
         self._video_stopping = False
         self._video_update_pending = False
         self._video_update_lock = threading.Lock()
+        self._vision_ui_lock = threading.Lock()
+        self._vision_panel = None
+        self._pending_vision_items = None
+        self._vision_update_after_id = None
         self._runtime_log_lock = threading.Lock()
+        self._last_window_size = None
+        self._window_configure_after_id = None
         self.runtime_log_path = self._create_runtime_log_file()
 
         self.bind("<Configure>", self.on_window_configure)
@@ -85,19 +93,14 @@ class SmartCribApp(ctk.CTk):
         # 初始化 BabyAgentSystem
         self._initialize_system()
 
-        try:
-            self.sync_music_porcupine_switch_from_system()
-        except Exception:
-            pass
-
     def apply_video_config(self, vision_config):
         """从 config.json 应用摄像头预览参数；限制范围避免边缘设备被过高帧率拖垮。"""
         cfg = vision_config or {}
         try:
-            self._video_camera_index = max(0, int(cfg.get("camera_index", self._video_camera_index)))
-            self._video_width = max(320, min(1280, int(cfg.get("camera_width", self._video_width))))
-            self._video_height = max(240, min(720, int(cfg.get("camera_height", self._video_height))))
-            self._video_target_fps = max(5, min(30, int(cfg.get("preview_fps", self._video_target_fps))))
+            self._video_camera_config = CameraOpenConfig.from_vision_config(cfg)
+            self._video_width = self._video_camera_config.width
+            self._video_height = self._video_camera_config.height
+            self._video_target_fps = self._video_camera_config.fps
         except Exception as e:
             self.log_msg(f"[摄像头] 读取视频配置失败，使用默认参数: {e}")
 
@@ -375,14 +378,6 @@ class SmartCribApp(ctk.CTk):
         music_ctl = ctk.CTkFrame(self.voice_identity_frame, fg_color="transparent")
         music_ctl.pack(fill="x", padx=10, pady=(2, 8))
 
-        self.music_porcupine_switch = ctk.CTkSwitch(
-            music_ctl,
-            text="Porcupine 音乐唤醒",
-            font=("Microsoft YaHei", 10),
-            command=self._on_music_porcupine_switch_toggle,
-        )
-        self.music_porcupine_switch.pack(side="left", padx=(0, 10))
-
         self.music_voice_btn = ctk.CTkButton(
             music_ctl,
             text="🎙️ 音乐语音",
@@ -396,15 +391,6 @@ class SmartCribApp(ctk.CTk):
             corner_radius=8,
         )
         self.music_voice_btn.pack(side="left", padx=(0, 10))
-
-        ctk.CTkLabel(
-            music_ctl,
-            text="开启：先说唤醒词再下指令（需 PICOVOICE_ACCESS_KEY）。关闭：连续听写，可直接说「下一首」等，无需 Porcupine。",
-            font=("Microsoft YaHei", 9),
-            text_color=SECONDARY_TEXT,
-            wraplength=380,
-            justify="left",
-        ).pack(side="left", fill="x", expand=True)
 
         music_player_row = ctk.CTkFrame(
             self.voice_identity_frame,
@@ -454,58 +440,17 @@ class SmartCribApp(ctk.CTk):
             command=self._ui_player_next,
         ).pack(side="left", padx=2, pady=6)
 
-        ppv_default = True
-        try:
-            cfg_fp = Path(__file__).resolve().parents[1] / "config.json"
-            if cfg_fp.exists():
-                with open(cfg_fp, encoding="utf-8") as cf:
-                    _mc = json.load(cf).get("music", {})
-                ppv_default = bool(_mc.get("use_porcupine_wake", True))
-        except Exception:
-            pass
-        if ppv_default:
-            self.music_porcupine_switch.select()
-        else:
-            self.music_porcupine_switch.deselect()
-
-    def _on_music_porcupine_switch_toggle(self):
-        try:
-            on = bool(self.music_porcupine_switch.get())
-            if hasattr(self, "_system") and self._system is not None:
-                self._system.set_music_use_porcupine_wake(on, persist=True)
-                mode = "Porcupine 唤醒" if on else "连续听写（无 Porcupine）"
-                self.log_msg(f"[音乐监听] 已设为：{mode}，已写入 config.json")
-                self._system.restart_music_voice_if_running_after_mode_change()
-            else:
-                cfg_fp = Path(__file__).resolve().parents[1] / "config.json"
-                if cfg_fp.exists():
-                    with open(cfg_fp, encoding="utf-8") as cf:
-                        cfg = json.load(cf)
-                    cfg.setdefault("music", {})["use_porcupine_wake"] = on
-                    with open(cfg_fp, "w", encoding="utf-8") as wf:
-                        json.dump(cfg, wf, ensure_ascii=False, indent=2)
-                        wf.write("\n")
-                self.log_msg(f"[音乐监听] 下次启动系统将使用：{'Porcupine' if on else '连续听写'}（已写入 config）")
-        except Exception as e:
-            self.log_msg(f"切换 Porcupine 音乐唤醒失败: {e}")
-
-    def sync_music_porcupine_switch_from_system(self):
-        if not getattr(self, "music_porcupine_switch", None) or not hasattr(self, "_system"):
-            return
-        try:
-            if getattr(self._system, "music_use_porcupine_wake", True):
-                self.music_porcupine_switch.select()
-            else:
-                self.music_porcupine_switch.deselect()
-        except Exception:
-            pass
-
     def _ui_ensure_baby_system(self):
         if not hasattr(self, "_system") or self._system is None:
-            from main import BabyAgentSystem
-
-            self._system = BabyAgentSystem(self)
+            self._system = self._create_baby_system()
             self._system_initialized = True
+        self._system.start()
+
+    def _create_baby_system(self):
+        from app.container import build_container
+        from app.lifecycle import BabyAgentSystem
+
+        return BabyAgentSystem(build_container(self))
 
     def _ui_player_previous(self):
         try:
@@ -645,6 +590,16 @@ class SmartCribApp(ctk.CTk):
         # 存储视觉数据项的列表
         self.vision_items = []
         self.max_vision_items = 10  # 最多显示10条
+        self._vision_panel = VisionPanelUpdater(
+            self.vision_scroll_frame,
+            VisionPanelStyles(
+                module_background=MODULE_BACKGROUND,
+                main_text=MAIN_TEXT,
+                secondary_text=SECONDARY_TEXT,
+                border_color=BORDER_COLOR,
+            ),
+            max_items=self.max_vision_items,
+        )
 
         self.log_card = ctk.CTkFrame(
             self.right_panel,
@@ -705,27 +660,37 @@ class SmartCribApp(ctk.CTk):
         Args:
             vision_items: 视觉数据列表，每项包含 id, imgcontent, timestamp, imgurl, videofile
         """
-        def _update():
-            # 清空现有内容
-            for widget in self.vision_scroll_frame.winfo_children():
-                widget.destroy()
-            
-            if not vision_items:
-                # 显示空状态
-                empty_label = ctk.CTkLabel(
-                    self.vision_scroll_frame,
-                    text="暂无视觉数据",
-                    font=("Microsoft YaHei", 12),
-                    text_color=SECONDARY_TEXT
-                )
-                empty_label.pack(pady=20)
+        with self._vision_ui_lock:
+            self._pending_vision_items = list(vision_items or [])
+            if self._vision_update_after_id is not None:
                 return
-            
-            # 显示最新的数据（最多max_vision_items条）
-            for item in vision_items[:self.max_vision_items]:
-                self._create_vision_item_widget(item)
-        
-        self.after(0, _update)
+            self._vision_update_after_id = "pending"
+
+        def _update():
+            with self._vision_ui_lock:
+                items = self._pending_vision_items or []
+                self._pending_vision_items = None
+                self._vision_update_after_id = None
+            try:
+                if not self.winfo_exists():
+                    return
+                panel = getattr(self, "_vision_panel", None)
+                if panel is not None:
+                    panel.update(items)
+            except Exception as e:
+                try:
+                    self.log_msg(f"视觉分析界面更新异常: {e}")
+                except Exception:
+                    pass
+
+        try:
+            after_id = self.after(80, _update)
+            with self._vision_ui_lock:
+                if self._vision_update_after_id == "pending":
+                    self._vision_update_after_id = after_id
+        except Exception:
+            with self._vision_ui_lock:
+                self._vision_update_after_id = None
     
     def update_radar_data(self, radar_data: dict):
         """更新雷达数据展示
@@ -800,95 +765,6 @@ class SmartCribApp(ctk.CTk):
         
         self.after(0, _update)
 
-    def _create_vision_item_widget(self, item: dict):
-        """创建单个视觉数据项的UI组件"""
-        item_frame = ctk.CTkFrame(
-            self.vision_scroll_frame,
-            fg_color=MODULE_BACKGROUND,
-            corner_radius=8,
-            border_width=1,
-            border_color=BORDER_COLOR
-        )
-        item_frame.pack(fill="x", padx=5, pady=5)
-
-        # 时间戳
-        timestamp = item.get("timestamp", "")
-        try:
-            # 尝试格式化时间
-            from datetime import datetime
-            dt = datetime.strptime(timestamp, "%a, %d %b %Y %H:%M:%S GMT")
-            time_str = dt.strftime("%H:%M:%S")
-        except:
-            time_str = timestamp[:8] if timestamp else "--:--:--"
-
-        time_label = ctk.CTkLabel(
-            item_frame,
-            text=time_str,
-            font=("Microsoft YaHei", 10),
-            text_color=SECONDARY_TEXT
-        )
-        time_label.pack(anchor="w", padx=10, pady=(8, 2))
-
-        # 内容描述
-        content = item.get("imgcontent", "无描述")
-        content_label = ctk.CTkLabel(
-            item_frame,
-            text=content,
-            font=("Microsoft YaHei", 11, "bold"),
-            text_color=MAIN_TEXT,
-            wraplength=300,
-            justify="left"
-        )
-        content_label.pack(anchor="w", padx=10, pady=(2, 5))
-
-        # 类别标签
-        category_colors = {
-            "熟睡": ("💤 熟睡", "#E3F2FD", "#1976D2"),
-            "侧睡趴睡": ("🛏️ 侧睡/趴睡", "#FFF3E0", "#F57C00"),
-            "刚睡醒": ("👀 刚睡醒", "#E8F5E9", "#388E3C"),
-            "坐起": ("🧘 坐起", "#F3E5F5", "#7B1FA2"),
-            "翻身": ("🔄 翻身", "#ECEFF1", "#546E7A"),
-            "站立": ("🚶 站立", "#FFEBEE", "#D32F2F"),
-            "高兴玩耍": ("😊 高兴玩耍", "#FFF9C4", "#FBC02D"),
-            "哭闹": ("😢 哭闹", "#FFEBEE", "#D32F2F"),
-            "危险动作": ("⚠️ 危险动作", "#FFEBEE", "#D32F2F")
-        }
-        
-        # 尝试从item获取category，或者根据内容推断
-        category = item.get("category")
-        if not category:
-            # 根据内容推断类别
-            for cat, keywords in [
-                ("熟睡", ["熟睡", "深睡", "睡得香"]),
-                ("侧睡趴睡", ["侧睡", "趴睡", "侧卧", "俯卧"]),
-                ("刚睡醒", ["刚睡醒", "醒来", "睡醒"]),
-                ("坐起", ["坐起", "坐着", "坐起来"]),
-                ("翻身", ["翻身", "翻转", "滚动"]),
-                ("站立", ["站立", "站着", "站起来", "爬高", "攀爬", "边缘"]),
-                ("高兴玩耍", ["高兴", "开心", "玩耍", "笑"]),
-                ("哭闹", ["哭闹", "哭", "大哭", "哭喊", "流泪", "难受", "痛苦"]),
-                ("危险动作", ["危险", "摔倒", "跌落", "碰撞", "窒息", "卡住", "被困"])
-            ]:
-                if any(k in content.lower() for k in keywords):
-                    category = cat
-                    break
-        
-        if category and category in category_colors:
-            category_text, category_bg, category_fg = category_colors[category]
-            category_label = ctk.CTkLabel(
-                item_frame,
-                text=category_text,
-                font=("Microsoft YaHei", 9, "bold"),
-                text_color=category_fg,
-                fg_color=category_bg,
-                corner_radius=4
-            )
-            category_label.pack(anchor="w", padx=10, pady=(0, 8))
-            
-            # 危险类别高亮边框
-            if category in ["站立", "哭闹", "危险动作"]:
-                item_frame.configure(border_color="#D32F2F", border_width=2)
-
     def update_status_ui(self, status_text, color):
         self.after(0, lambda: self.status_main_label.configure(text=status_text, text_color=color))
 
@@ -927,10 +803,7 @@ class SmartCribApp(ctk.CTk):
     def toggle_music_voice_control(self):
         """启动/停止由主程序托管的音乐语音控制。"""
         try:
-            if not hasattr(self, "_system"):
-                from main import BabyAgentSystem
-                self._system = BabyAgentSystem(self)
-                self._system_initialized = True
+            self._ui_ensure_baby_system()
 
             uni = getattr(self._system, "music_unifies_voice_assistant", lambda: True)()
             btn_w = getattr(self, "music_voice_btn", None)
@@ -943,11 +816,6 @@ class SmartCribApp(ctk.CTk):
             elif uni and merged_visual:
                 self._system.stop_music_voice_control()
             else:
-                if hasattr(self, "music_porcupine_switch"):
-                    self._system.set_music_use_porcupine_wake(
-                        bool(self.music_porcupine_switch.get()),
-                        persist=True,
-                    )
                 self._system.start_music_voice_control()
                 if self._system.is_music_voice_control_running() and hasattr(self, "music_voice_btn"):
                     self.music_voice_btn.configure(text="⏹ 音乐语音", fg_color=PRIMARY_COLOR)
@@ -1133,7 +1001,8 @@ class SmartCribApp(ctk.CTk):
         if self.is_monitoring:
             self.log_msg(f"[UI] 发送安抚指令: {text}")
             if hasattr(self, 'redis_client'):
-                self.redis_client.publish(SOOTHING_COMMANDS_CHANNEL, {"command": "play_text_to_speech", "text": text})
+                command = SoothingCommand(command="play_text_to_speech", text=text).to_dict()
+                self.redis_client.publish(SOOTHING_COMMANDS_CHANNEL, command)
         else:
             self.log_msg("请先点击'开始监控'")
 
@@ -1149,13 +1018,12 @@ class SmartCribApp(ctk.CTk):
             self._start_video_capture_async()
             self.animate_radar()
 
-            from main import BabyAgentSystem
-            import traceback
             self.log_msg(f"[DEBUG] toggle_monitoring: 检查 _system 属性")
-            if not hasattr(self, '_system'):
+            if not hasattr(self, '_system') or self._system is None:
                 self.log_msg(f"[DEBUG] 创建新的 BabyAgentSystem 实例")
-                self._system = BabyAgentSystem(self)
+                self._system = self._create_baby_system()
                 self._system_initialized = True
+                self._system.start()
                 try:
                     self._system.redis_client.client.ping()
                     if self._system.redis_client.is_using_in_memory():
@@ -1230,28 +1098,10 @@ class SmartCribApp(ctk.CTk):
         def _open_camera():
             cap = None
             try:
-                backend = cv2.CAP_DSHOW if os.name == "nt" else (cv2.CAP_V4L2 if sys.platform.startswith("linux") else 0)
-                cap = cv2.VideoCapture(self._video_camera_index, backend) if backend else cv2.VideoCapture(self._video_camera_index)
-                if (not cap or not cap.isOpened()) and backend:
-                    if cap:
-                        cap.release()
-                    cap = cv2.VideoCapture(self._video_camera_index)
-                if cap:
-                    try:
-                        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._video_width)
-                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._video_height)
-                        cap.set(cv2.CAP_PROP_FPS, self._video_target_fps)
-                        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-                    except Exception:
-                        pass
-                if not cap or not cap.isOpened():
-                    raise RuntimeError("摄像头打开失败")
-                for _ in range(3):
-                    try:
-                        cap.read()
-                    except Exception:
-                        break
+                result = open_camera_capture(self._video_camera_config, log=self.log_msg)
+                cap = result.capture
+                self._video_width = result.width or self._video_width
+                self._video_height = result.height or self._video_height
                 with self._video_cap_lock:
                     old_cap = self.video_cap
                     self.video_cap = cap
@@ -1264,7 +1114,11 @@ class SmartCribApp(ctk.CTk):
                 self._video_last_perf_log = time.time()
                 self._video_slow_frames = 0
                 self._video_frames_seen = 0
-                self.log_msg(f"✅ 摄像头已打开：{self._video_width}x{self._video_height}@{self._video_target_fps}fps")
+                self.log_msg(
+                    "✅ 摄像头已打开："
+                    f"{result.source_label} "
+                    f"{self._video_width}x{self._video_height}@{self._video_target_fps}fps"
+                )
                 if self.is_monitoring and (not self._video_thread or not self._video_thread.is_alive()):
                     self._video_thread = threading.Thread(target=self.video_loop, daemon=True, name="CameraPreviewThread")
                     self._video_thread.start()
@@ -1427,17 +1281,35 @@ class SmartCribApp(ctk.CTk):
             self._release_video_capture_async()
 
     def on_window_configure(self, event):
+        if getattr(event, "widget", None) is not self:
+            return
+        new_size = (int(getattr(event, "width", 0) or 0), int(getattr(event, "height", 0) or 0))
+        if new_size == self._last_window_size:
+            return
+        previous_size = self._last_window_size
+        self._last_window_size = new_size
+        if previous_size is None:
+            return
+        if abs(new_size[0] - previous_size[0]) < 2 and abs(new_size[1] - previous_size[1]) < 2:
+            return
+
         current_time = time.time()
         if current_time - self.last_configure_time < 0.1:
             return
         self.last_configure_time = current_time
 
         self.is_configuring = True
+        if self._window_configure_after_id is not None:
+            try:
+                self.after_cancel(self._window_configure_after_id)
+            except Exception:
+                pass
 
         def mark_configure_done():
             self.is_configuring = False
+            self._window_configure_after_id = None
 
-        self.after(300, mark_configure_done)
+        self._window_configure_after_id = self.after(120, mark_configure_done)
 
     def on_close(self):
         self.is_monitoring = False
@@ -1446,11 +1318,8 @@ class SmartCribApp(ctk.CTk):
 
         def _cleanup_system():
             try:
-                if hasattr(self, "_system"):
-                    if self._system.is_music_voice_control_running():
-                        self._system.stop_music_voice_control()
-                    if getattr(self._system, "voice_assistant", None):
-                        self._system.stop_voice_assistant()
+                if hasattr(self, "_system") and self._system is not None:
+                    self._system.stop()
             except Exception as e:
                 print(f"关闭程序时清理资源失败: {e}")
 
@@ -1489,11 +1358,11 @@ class SmartCribApp(ctk.CTk):
         self.log_msg(f"[UI] 模拟状态: {state_name} ({state_id})")
         
         if hasattr(self, 'redis_client') and self.redis_client:
-            event = {
-                "state_id": state_id,
-                "timestamp": time.time(),
-                "source": "ui_simulation"
-            }
+            event = BabyStateEvent(
+                state_id=state_id,
+                timestamp=time.time(),
+                source="ui_simulation",
+            ).to_dict()
             self.redis_client.publish(LANGGRAPH_INPUT_CHANNEL, event)
             self.log_msg(f"[UI] 已发送状态事件到 LangGraph 编排器")
         else:
@@ -1502,10 +1371,10 @@ class SmartCribApp(ctk.CTk):
     def _initialize_system(self):
         """初始化 BabyAgentSystem"""
         try:
-            from main import BabyAgentSystem
             self.log_msg("[DEBUG] 正在初始化 BabyAgentSystem...")
-            self._system = BabyAgentSystem(self)
+            self._system = self._create_baby_system()
             self._system_initialized = True
+            self._system.start()
             try:
                 self._system.redis_client.client.ping()
                 if self._system.redis_client.is_using_in_memory():
@@ -1567,7 +1436,7 @@ class SmartCribApp(ctk.CTk):
             else:
                 btn.configure(fg_color="transparent", text_color=SECONDARY_TEXT, border_width=1)
 
-        if hasattr(self, "_system"):
+        if hasattr(self, "_system") and self._system is not None:
             self._system.set_voice_identity(identity_id)
             if self._system.voice_assistant:
                 self.log_msg(f"[UI] 语音助手已切换到 {identity_names.get(identity_id)} 身份")

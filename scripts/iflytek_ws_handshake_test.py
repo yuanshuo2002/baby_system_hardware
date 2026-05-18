@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import ssl
 import sys
@@ -31,32 +30,19 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.env_loader import load_project_env
 from core.iflytek_ws_auth import (
     build_ws_auth_url_and_date,
     handshake_headers_from_wss_url,
     iflytek_ws_handshake_headers,
 )
-CONFIG_PATH = ROOT / "config.json"
-ENV_PATH = ROOT / ".env"
+from core.script_runtime_config import get_config_path, load_project_config
+
+CONFIG_PATH = get_config_path(ROOT)
 
 
 def _load_project_dotenv_like_main() -> None:
-    if not ENV_PATH.is_file():
-        return
-    text = ENV_PATH.read_text(encoding="utf-8")
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = val
+    load_project_env(ROOT)
 
 
 def _read_creds(iflytek: dict) -> tuple[str, str, str]:
@@ -71,7 +57,7 @@ def main() -> int:
     parser.add_argument(
         "--url",
         default="",
-        help="完整 wss URL（可选；不设则从 config.json + .env 按当前工程 host/path 动态生成）",
+        help="完整 wss URL（可选；不设则从配置与环境变量按当前工程 host/path 动态生成）",
     )
     parser.add_argument(
         "--ssl-verify",
@@ -88,10 +74,9 @@ def main() -> int:
     if not url:
         _load_project_dotenv_like_main()
         if not CONFIG_PATH.is_file():
-            print("未找到 config.json，请从项目根运行或使用 --url。")
+            print("未找到配置文件，请从项目根运行或使用 --url。")
             return 2
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            config = json.load(f)
+        config = load_project_config(ROOT, CONFIG_PATH)
         iflytek = config.get("iflytek") or {}
         _app_id, api_key, api_secret = _read_creds(iflytek)
         if not (api_key.strip() and api_secret.strip()):

@@ -9,7 +9,15 @@
     "max_recording_duration": 6,
     "wake_max_recording_duration": 5,
     "tts_enabled": true,
-    "wake_response": "我在，请讲"
+    "wake_response": "我在，请讲",
+    "wake_words_path": "config/wake_words.json",
+    "wake_max_prefix_chars": 4,
+    "wake_fuzzy_distance": 1,
+    "wake_debug_log_text": true
+  },
+  "audio_input": {
+    "device_index": -1,
+    "frame_length": 512
   },
   "audio_output": {
     "master_volume": 1.0,
@@ -36,15 +44,6 @@
     "min_band_ratio": 0.35,
     "cooldown_sec": 25,
     "debug_log_interval_sec": 4
-  },
-  "porcupine": {
-    "wake_words_path": "config/wake_words.json",
-    "access_key_env": "PICOVOICE_ACCESS_KEY",
-    "wake_word": "小宝助手",
-    "keyword_path": "",
-    "model_path": "",
-    "builtin_keyword": "",
-    "sensitivity": 0.65
   },
   "iflytek": {
     "enabled": true,
@@ -79,13 +78,24 @@
     "unified_with_voice_assistant": true,
     "unified_standby_continuous_listen": true,
     "require_wake_word": true,
-    "use_porcupine_wake": false,
     "continuous_listen_gap_sec": 0.25,
     "auto_start_voice_control": true,
     "normal_volume": 70,
     "recognition_volume": 20,
     "fallback_to_llm_chat": true,
     "llm_chat_min_text_len": 2
+  },
+  "script_defaults": {
+    "human_voice_command": {
+      "device_index": -1
+    },
+    "cry_monitor_mic_check": {
+      "device_index": -1,
+      "seconds": 6.0,
+      "frame_length": 512,
+      "segment_sec": 0.0,
+      "save_path": ""
+    }
   },
   "cloud_music": {
     "enabled": true,
@@ -119,15 +129,29 @@
     "storage_url": "http://223.247.96.246:30006/api/faceunderstand/add",
     "upload_url": "http://223.247.96.246:30001/vlm_api/upload",
     "list_url": "http://223.247.96.246:30006/api/faceunderstand/list",
-    "camera_index": 0,
+    "camera_device": "/dev/video65",
+    "camera_candidates": [
+      "/dev/video65"
+    ],
     "camera_width": 640,
     "camera_height": 480,
-    "preview_fps": 20,
+    "preview_fps": 3,
+    "camera_backend": "auto",
+    "camera_fourcc": "MJPG",
+    "camera_buffer_size": 1,
+    "camera_warmup_frames": 1,
+    "camera_validation_frames": 1,
+    "camera_auto_discover": true,
+    "check_interval_sec": 0.5,
     "face_confidence_threshold": 0.6,
-    "preview_face_detect_stride": 2,
-    "preview_face_detect_fps": 10,
+    "preview_processing_fps": 1,
+    "preview_face_detection_enabled": false,
+    "preview_face_detect_stride": 4,
+    "preview_face_detect_fps": 2,
     "action_recognition_without_face": true,
-    "recognition_interval_sec": 2.0,
+    "recognition_interval_sec": 6.0,
+    "api_error_backoff_initial_sec": 0.25,
+    "api_error_backoff_max_sec": 1.0,
     "state_transition_confirmations": 2,
     "state_transition_window_sec": 12,
     "state_transition_min_gap_sec": 1.0,
@@ -138,12 +162,12 @@
     "sleep_to_wake_confirmations": 3,
     "danger_action_confirmations": 1,
     "crying_confirmations": 1,
-    "action_api_timeout_sec": 12,
-    "api_jpeg_quality": 72,
-    "api_frame_max_width": 640,
-    "record_fps": 10,
+    "action_api_timeout_sec": 6,
+    "api_jpeg_quality": 60,
+    "api_frame_max_width": 480,
+    "record_fps": 3,
     "record_duration_sec": 6,
-    "record_frame_max_width": 480,
+    "record_frame_max_width": 360,
     "unknown_person_alert_text": "检测到未知人员啦",
     "unknown_person_alert_cooldown_sec": 90,
     "unknown_person_alert_min_confirmations": 1,
@@ -151,7 +175,13 @@
   },
   "radar": {
     "api_url": "http://223.247.96.246:30006/api/r60abd1/get_by_deviceid/R60ABD1",
-    "enabled": true
+    "enabled": true,
+    "update_interval_sec": 5.0,
+    "request_timeout_sec": 10.0,
+    "max_update_interval_sec": 60.0,
+    "historical_after_sec": 3600.0,
+    "error_log_interval_sec": 30.0,
+    "stop_join_timeout_sec": 2.0
   },
   "tts": {
     "api_url": "http://223.247.96.246:30028/v1/audio/generate_speech",

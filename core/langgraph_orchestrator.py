@@ -7,6 +7,7 @@ from config.baby_state_config import BabyStateConfig
 from config.dialogue_loader import get_random_dialogue
 from config.scene_environment import get_scene_environment
 from config.settings import NOTIFICATION_COMMANDS_CHANNEL, SOOTHING_COMMANDS_CHANNEL
+from contracts import BabyStateEvent, NotificationCommand, SoothingCommand
 
 
 class BabyCareGraphState(TypedDict, total=False):
@@ -131,10 +132,11 @@ class LangGraphOrchestrator:
 
     def handle_input_event(self, event_data):
         """统一处理视觉、模拟和历史异常事件。"""
-        self.log(f"Handling input event: {event_data}")
+        event = BabyStateEvent.from_mapping(event_data or {}).to_dict()
+        self.log(f"Handling input event: {event}")
         initial_state: BabyCareGraphState = {
-            "raw_event": event_data or {},
-            "timestamp": (event_data or {}).get("timestamp", time.time()),
+            "raw_event": event,
+            "timestamp": event.get("timestamp", time.time()),
         }
         result = self.graph.invoke(initial_state)
         if result.get("blocked_reason"):
@@ -341,6 +343,7 @@ class LangGraphOrchestrator:
         else:
             return {**state, "should_audio": False, "blocked_reason": f"未知的音频类型: {audio_type}"}
 
+        command = SoothingCommand.from_mapping(command).to_dict()
         return {**state, "should_audio": True, "audio_command": command}
 
     def _build_notification_command(self, state: BabyCareGraphState) -> BabyCareGraphState:
@@ -364,6 +367,7 @@ class LangGraphOrchestrator:
             "timestamp": state.get("timestamp", time.time()),
         }
 
+        notification_command = NotificationCommand.from_mapping(notification_command).to_dict()
         return {**state, "should_notify": True, "notification_command": notification_command}
 
     def _dispatch_actions(self, state: BabyCareGraphState) -> BabyCareGraphState:

@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 from pathlib import Path
@@ -20,10 +19,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.env_loader import load_project_env
 from core.iflytek_ws_auth import build_ws_auth_url
+from core.script_runtime_config import get_config_path, get_env_path, load_project_config
 
-CONFIG_PATH = ROOT / "config.json"
-ENV_PATH = ROOT / ".env"
+CONFIG_PATH = get_config_path(ROOT)
+ENV_PATH = get_env_path(ROOT)
 
 
 def _mask(s: str) -> str:
@@ -49,22 +50,7 @@ def _iflytek_ws_credentials_ready(config: dict) -> bool:
 
 def _load_project_dotenv_like_main() -> None:
     """与 main._load_project_dotenv 保持一致（含 BOM）。不覆盖已存在的环境变量。"""
-    if not ENV_PATH.is_file():
-        return
-    text = ENV_PATH.read_text(encoding="utf-8")
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = val
+    load_project_env(ROOT)
 
 
 def main() -> int:
@@ -77,8 +63,7 @@ def main() -> int:
         print("找不到 config.json，请先回到项目根或检查脚本路径。")
         return 2
 
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        config = json.load(f)
+    config = load_project_config(ROOT, CONFIG_PATH)
     iflytek = config.get("iflytek") or {}
 
     ak_env = str(iflytek.get("app_id_env", "IFLYTEK_APP_ID"))

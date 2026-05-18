@@ -6,11 +6,17 @@ from pathlib import Path
 
 def load_project_env(project_root: Path | str) -> None:
     """Load simple KEY=VALUE pairs from project .env without overriding existing env vars."""
-    env_path = Path(project_root) / ".env"
+    configured_env = os.getenv("BABY_ENV_PATH", "")
+    env_path = Path(configured_env).expanduser() if configured_env else Path(project_root) / ".env"
+    if not env_path.is_absolute():
+        env_path = Path(project_root) / env_path
     if not env_path.exists():
         return
 
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+    text = env_path.read_text(encoding="utf-8")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue

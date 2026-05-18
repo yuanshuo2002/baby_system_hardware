@@ -35,6 +35,9 @@ class VisionAPIClient:
         self._consecutive_failures = 0
         self._last_error_log_time = 0
         self._error_log_interval = 30
+        self._last_success_log_time = 0.0
+        self._success_log_interval = 10.0
+        self._latest_ui_signature = ""
 
         # 存储最新的视觉数据用于UI展示
         self._latest_vision_data: List[Dict[str, Any]] = []
@@ -51,9 +54,9 @@ class VisionAPIClient:
         """设置危险检测回调函数"""
         self._danger_callback = callback
         
-    def set_check_interval(self, interval_seconds: int):
+    def set_check_interval(self, interval_seconds: float):
         """设置检查间隔（秒）"""
-        self._check_interval = max(1, interval_seconds)
+        self._check_interval = max(0.2, float(interval_seconds))
         self._current_interval = self._check_interval
         
     def _fetch_vision_data(self) -> Optional[List[Dict[str, Any]]]:
@@ -65,7 +68,7 @@ class VisionAPIClient:
                 if data.get("success") and data.get("code") == 0:
                     self._record_success()
                     vision_list = data.get("data", {}).get("list", [])
-                    self.log(f"获取到视觉数据 {len(vision_list)} 条")
+                    self._log_success_throttled(f"获取到视觉数据 {len(vision_list)} 条")
                     return vision_list
                 else:
                     self._record_failure(f"API返回错误: {data}")
@@ -93,6 +96,12 @@ class VisionAPIClient:
         now = time.time()
         if now - self._last_error_log_time >= self._error_log_interval:
             self._last_error_log_time = now
+            self.log(message)
+
+    def _log_success_throttled(self, message: str):
+        now = time.time()
+        if now - self._last_success_log_time >= self._success_log_interval:
+            self._last_success_log_time = now
             self.log(message)
 
     def _stable_item_key(self, item: Dict[str, Any]) -> str:
@@ -153,6 +162,11 @@ class VisionAPIClient:
     
     def _update_ui(self, vision_list: List[Dict[str, Any]]):
         """更新UI"""
+        signature = self._vision_list_signature(vision_list)
+        if signature == self._latest_ui_signature:
+            return
+        self._latest_ui_signature = signature
+
         with self._data_lock:
             self._latest_vision_data = vision_list[:20]  # 保留最新的20条
         
@@ -166,6 +180,10 @@ class VisionAPIClient:
         """获取最新的视觉数据"""
         with self._data_lock:
             return self._latest_vision_data.copy()
+
+    def _vision_list_signature(self, vision_list: List[Dict[str, Any]]) -> str:
+        keys = [self._stable_item_key(item) for item in vision_list[:20]]
+        return "|".join(keys)
     
     def _check_loop(self):
         """主检查循环"""
@@ -191,11 +209,12 @@ class VisionAPIClient:
                 self.log(f"检查循环异常: {e}")
             
             # 等待下一次检查。上游异常时指数退避，避免接口 5xx 时持续刷请求。
-            wait_seconds = max(1, self._current_interval)
+            wait_seconds = max(0.2, float(self._current_interval))
             elapsed = 0.0
             while self._running and elapsed < wait_seconds:
-                time.sleep(0.2)
-                elapsed += 0.2
+                step = min(0.1, wait_seconds - elapsed)
+                time.sleep(step)
+                elapsed += step
         
         self.log("视觉API监控线程已停止")
     

@@ -5,7 +5,7 @@
 
 用法（在项目根目录）：
   python scripts/iflytek_auth_check.py
-  python scripts/iflytek_auth_check.py --config config.json
+  python scripts/iflytek_auth_check.py --config <config-path>
   python scripts/iflytek_auth_check.py --url "wss://...(完整即时生成的URL)..."
 
 可选：本地调试时打印完整 wss（含 authorization，勿截图外发）：
@@ -13,7 +13,7 @@
   python scripts/iflytek_auth_check.py --skip-handshake --debug-print-ws-url  # 仅生成并打印，不连网
 
 可选：在握手通过后做一次真实听写（需 soundfile 等依赖与有效音频）：
-  python scripts/iflytek_auth_check.py --sample-audio samples/test.wav --speach-type mandarin
+  python scripts/iflytek_auth_check.py --sample-audio <sample-wav> --speach-type mandarin
 
 退出码：0 全部成功；1 凭证/配置未就绪或握手失败（终端已打印排查说明）；2 握手成功但听写失败（若指定了 --sample-audio）。
 """
@@ -32,36 +32,21 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.env_loader import load_project_env
 from core.iflytek_ws_auth import (
     build_ws_auth_url_and_date,
     handshake_headers_from_wss_url,
     iflytek_ws_handshake_headers,
 )
+from core.script_runtime_config import get_config_path, get_env_path, load_project_config
 
 
 def _load_project_dotenv() -> None:
     """与 main.py 一致：项目根 .env、UTF-8 BOM、不覆盖已存在环境变量。"""
-    env_path = ROOT / ".env"
-    if not env_path.is_file():
-        return
     try:
-        text = env_path.read_text(encoding="utf-8")
+        load_project_env(ROOT)
     except OSError as e:
         print(f"[环境] 无法读取 .env: {e}")
-        return
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = val
 
 
 def _mask(secret: str) -> str:
@@ -372,7 +357,7 @@ def diagnose_runtime_asr(msg: str) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="科大讯飞 WebSocket 听写 · 鉴权与错误排查")
-    parser.add_argument("--config", default=str(ROOT / "config.json"), help="配置文件路径")
+    parser.add_argument("--config", default=str(get_config_path(ROOT)), help="配置文件路径")
     parser.add_argument(
         "--url",
         default="",
@@ -402,12 +387,11 @@ def main() -> int:
         print(f"[错误] 找不到配置文件: {cfg_path}")
         return 1
 
-    with open(cfg_path, "r", encoding="utf-8") as f:
-        config = json.load(f)
+    config = load_project_config(ROOT, cfg_path)
     iflytek = config.get("iflytek") or {}
 
     print("—— 第一阶段：凭证与环境 ——")
-    for line in analyze_credential_layer(iflytek, ROOT / ".env"):
+    for line in analyze_credential_layer(iflytek, get_env_path(ROOT)):
         print(line)
     print()
 

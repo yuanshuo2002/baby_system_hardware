@@ -24,6 +24,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from services.vision.camera_device import CameraOpenConfig, open_camera_capture
+
 
 class DummyRedis:
     def publish(self, *_args, **_kwargs):
@@ -44,33 +46,36 @@ def _make_frame(width: int, height: int, seq: int) -> np.ndarray:
     return frame
 
 
-def _open_camera(index: int, width: int, height: int, fps: int):
-    backend = cv2.CAP_DSHOW if sys.platform.startswith("win") else 0
+def _load_vision_config() -> dict[str, Any]:
+    config_path = PROJECT_ROOT / "config.json"
+    if not config_path.exists():
+        return {}
+    try:
+        return json.loads(config_path.read_text(encoding="utf-8")).get("vision_api", {}) or {}
+    except Exception:
+        return {}
+
+
+def _open_camera(args: argparse.Namespace):
+    vision_config = _load_vision_config()
+    if args.camera_device:
+        vision_config["camera_device"] = args.camera_device
+    elif args.camera_index is not None and "camera_device" not in vision_config:
+        vision_config["camera_index"] = args.camera_index
+    vision_config["camera_width"] = args.width
+    vision_config["camera_height"] = args.height
+    vision_config["preview_fps"] = args.fps
+
     started = time.perf_counter()
-    cap = cv2.VideoCapture(index, backend) if backend else cv2.VideoCapture(index)
+    result = open_camera_capture(CameraOpenConfig.from_vision_config(vision_config))
     open_ms = (time.perf_counter() - started) * 1000.0
-    if cap:
-        try:
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-            cap.set(cv2.CAP_PROP_FPS, fps)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:
-            pass
-    return cap, open_ms
+    return result.capture, open_ms, result.source_label
 
 
 def _build_video_agent():
     from agents.video_agent import VideoAgent
 
-    config_path = PROJECT_ROOT / "config.json"
-    vision_config = {}
-    if config_path.exists():
-        try:
-            vision_config = json.loads(config_path.read_text(encoding="utf-8")).get("vision_api", {})
-        except Exception:
-            vision_config = {}
+    vision_config = _load_vision_config()
     agent = VideoAgent(DummyRedis(), _silent_log, vision_config=vision_config)
     agent.face_system.trigger_recognition = lambda _frame: None
     return agent
@@ -107,14 +112,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     samples: list[float] = []
     frames = 0
     open_ms = None
+    camera_source = None
     cap = None
 
     if args.mode == "camera":
-        cap, open_ms = _open_camera(args.camera_index, args.width, args.height, args.fps)
+        cap, open_ms, camera_source = _open_camera(args)
         if not cap or not cap.isOpened():
             if cap:
                 cap.release()
-            raise RuntimeError(f"camera open failed: index={args.camera_index}")
+            raise RuntimeError(f"camera open failed: source={args.camera_device or args.camera_index}")
         for _ in range(max(0, args.warmup_frames)):
             cap.read()
 
@@ -174,6 +180,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "width": args.width,
             "height": args.height,
             "target_fps": args.fps,
+            "camera_source": camera_source,
             "realtime": bool(args.realtime),
         }
     )
@@ -187,7 +194,8 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--fps", type=int, default=15)
-    parser.add_argument("--camera-index", type=int, default=0)
+    parser.add_argument("--camera-device", help="Camera device path or index. Defaults to config.json auto selection.")
+    parser.add_argument("--camera-index", type=int)
     parser.add_argument("--warmup-frames", type=int, default=3)
     parser.add_argument("--process-video-agent", action="store_true", help="Run VideoAgent.process_frame on each frame.")
     parser.add_argument("--realtime", action="store_true", help="Sleep to target FPS instead of running flat out.")

@@ -3,14 +3,15 @@
 """
 本地音乐管理前端。
 
-用于把用户合法拥有或可授权使用的音乐导入到 music/ 场景目录，
-并同步维护 music_manifest.json。
+用于把用户合法拥有或可授权使用的音乐导入到配置的场景目录，
+并同步维护配置的音乐清单。
 """
 
 from __future__ import annotations
 
 import json
 import shutil
+import sys
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -18,8 +19,16 @@ import customtkinter as ctk
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-MUSIC_ROOT = PROJECT_ROOT / "music"
-MANIFEST_PATH = PROJECT_ROOT / "music_manifest.json"
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from core.env_loader import load_project_env
+from core.script_runtime_config import load_project_config, music_local_root, music_manifest_path
+
+load_project_env(PROJECT_ROOT)
+APP_CONFIG = load_project_config(PROJECT_ROOT)
+MUSIC_ROOT = music_local_root(PROJECT_ROOT, APP_CONFIG)
+MANIFEST_PATH = music_manifest_path(PROJECT_ROOT, APP_CONFIG)
 SCENES = {
     "sleep": "睡眠/安抚",
     "play": "玩耍/儿歌",
@@ -87,7 +96,7 @@ class MusicManagerApp(ctk.CTk):
 
         notice = ctk.CTkLabel(
             self,
-            text="仅导入你拥有版权、已购买或获得授权的音乐文件。导入后会复制到项目 music/ 对应场景目录。",
+            text=f"仅导入你拥有版权、已购买或获得授权的音乐文件。导入后会复制到 {MUSIC_ROOT.name}/ 对应场景目录。",
             font=("Microsoft YaHei", 12),
             text_color="#948A75",
             wraplength=700,
@@ -180,7 +189,7 @@ class MusicManagerApp(ctk.CTk):
 
         save_manifest(self.manifest)
         self.refresh_list()
-        messagebox.showinfo("扫描完成", f"已同步 {added} 个新增文件到 music_manifest.json。")
+        messagebox.showinfo("扫描完成", f"已同步 {added} 个新增文件到 {MANIFEST_PATH.name}。")
 
     def open_music_dir(self) -> None:
         import os
