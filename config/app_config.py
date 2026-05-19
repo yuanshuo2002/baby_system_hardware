@@ -74,7 +74,6 @@ class AudioConfig:
     voice: dict[str, Any] = field(default_factory=dict)
     asr: dict[str, Any] = field(default_factory=dict)
     tts: dict[str, Any] = field(default_factory=dict)
-    cry_detection: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_app_config(cls, raw: Mapping[str, Any]) -> "AudioConfig":
@@ -88,7 +87,6 @@ class AudioConfig:
             voice=_section(raw, "voice"),
             asr=_section(raw, "asr"),
             tts=_section(raw, "tts"),
-            cry_detection=_section(raw, "audio_cry_detection"),
         )
 
 

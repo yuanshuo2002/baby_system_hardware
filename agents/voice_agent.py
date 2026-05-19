@@ -33,11 +33,11 @@ from services.audio import (
     DialogueService,
     MicMonitor,
     PlaybackReferenceBuffer,
-    build_audio_cry_event,
     is_valid_tts_audio,
     load_compatible_vad_model,
     normalize_tts_text,
     normalized_cross_correlation,
+    resolve_pvrecorder_device_index,
     resample_linear,
     WakeWordMatcher,
     load_wake_words,
@@ -84,7 +84,6 @@ class IntegratedVoiceAssistant:
         music_duck_hooks: tuple[Callable[[], None], Callable[[], None]] | None = None,
         identity_switch_notify: Callable[[str], None] | None = None,
         user_task_hooks: tuple[Callable[[str, str], str], Callable[[str], None]] | None = None,
-        cry_event_callback: Callable[[dict], None] | None = None,
     ):
         self.vad_model = None
         self._vad_model_lock = threading.Lock()
@@ -96,7 +95,6 @@ class IntegratedVoiceAssistant:
         self.music_duck_hooks = music_duck_hooks
         self.identity_switch_notify = identity_switch_notify
         self.user_task_hooks = user_task_hooks
-        self.cry_event_callback = cry_event_callback
         self.asr_service = ASRService(self)
         self.dialogue_service = DialogueService(self)
         self.running_flag = False
@@ -194,7 +192,12 @@ class IntegratedVoiceAssistant:
         self._play_lock = threading.Lock()
         self._play_task = None
 
-        device_index = int(self.voice_config.get("pv_device_index", -1))
+        configured_device_index = int(self.voice_config.get("pv_device_index", -1))
+        device_index = resolve_pvrecorder_device_index(
+            configured_device_index,
+            keywords=self.voice_config.get("pv_device_keywords"),
+            log=self.log,
+        )
         frame_length = int(self.voice_config.get("pv_frame_length", 512))
         self._mic_vad_stride = max(1, int(self.voice_config.get("vad_process_stride", 2)))
         self.mic = MicMonitor(device_index=device_index, assistant=self, frame_length=frame_length, max_seconds=25)
@@ -232,29 +235,6 @@ class IntegratedVoiceAssistant:
         g = float(music_cfg.get("continuous_listen_gap_sec", 0.25))
         self.music_unified_listen_gap_sec = max(0.05, min(2.0, g))
         self.music_llm_min_len = int(music_cfg.get("llm_chat_min_text_len", 2))
-
-        cry_cfg = self.config.get("audio_cry_detection", {})
-        self.audio_cry_detection_enabled = bool(cry_cfg.get("enabled", True))
-        self.audio_cry_window_sec = max(1.2, min(6.0, float(cry_cfg.get("window_sec", 2.8))))
-        self.audio_cry_interval_sec = max(0.3, min(3.0, float(cry_cfg.get("interval_sec", 0.8))))
-        self.audio_cry_threshold = max(0.1, min(0.99, float(cry_cfg.get("threshold", 0.58))))
-        self.audio_cry_confirmations = max(1, min(5, int(cry_cfg.get("confirmations", 1))))
-        self.audio_cry_cooldown_sec = max(5.0, min(180.0, float(cry_cfg.get("cooldown_sec", 25.0))))
-        self.audio_cry_debug_log_interval_sec = max(0.0, min(60.0, float(cry_cfg.get("debug_log_interval_sec", 8.0))))
-        self.audio_cry_min_rms = max(0.0005, min(0.05, float(cry_cfg.get("min_rms", 0.0015))))
-        self.audio_cry_min_peak = max(0.005, min(0.30, float(cry_cfg.get("min_peak", 0.012))))
-        self.audio_cry_weak_min_rms = max(0.0004, min(0.02, float(cry_cfg.get("weak_min_rms", 0.0007))))
-        self.audio_cry_weak_min_peak = max(0.003, min(0.20, float(cry_cfg.get("weak_min_peak", 0.006))))
-        self.audio_cry_weak_threshold = max(
-            self.audio_cry_threshold,
-            min(0.99, float(cry_cfg.get("weak_threshold", 0.54))),
-        )
-        self.audio_cry_min_active_ratio = max(0.02, min(0.50, float(cry_cfg.get("min_active_ratio", 0.05))))
-        self.audio_cry_min_band_ratio = max(0.20, min(0.90, float(cry_cfg.get("min_band_ratio", 0.35))))
-        self._audio_cry_last_event_at = 0.0
-        self._audio_cry_candidate_count = 0
-        self._audio_cry_last_diag_at = 0.0
-        self._audio_cry_monitor_task = None
 
         self.log("✅ 语音系统初始化完成 (lazy MicMonitor + EchoGate)")
 
@@ -2120,150 +2100,6 @@ class IntegratedVoiceAssistant:
 
                 await asyncio.sleep(1.0)
 
-    async def _audio_cry_monitor_loop(self):
-        if not self.audio_cry_detection_enabled:
-            self.log("[哭声监听] 已关闭：config.audio_cry_detection.enabled=false")
-            return
-        if not self.cry_event_callback:
-            self.log("[哭声监听] 未启动：缺少 crying 事件回调")
-            return
-        try:
-            from core.cry_sound_detector import (
-                DEFAULT_SAMPLE_RATE,
-                CrySoundGateConfig,
-                detect_cry_sound,
-                evaluate_cry_sound_candidate,
-            )
-        except Exception as e:
-            self.log(f"[哭声监听] 检测器加载失败，已关闭: {e}")
-            return
-
-        gate_config = CrySoundGateConfig(
-            threshold=self.audio_cry_threshold,
-            weak_threshold=self.audio_cry_weak_threshold,
-            min_rms=self.audio_cry_min_rms,
-            min_peak=self.audio_cry_min_peak,
-            weak_min_rms=self.audio_cry_weak_min_rms,
-            weak_min_peak=self.audio_cry_weak_min_peak,
-            min_active_ratio=self.audio_cry_min_active_ratio,
-            min_band_ratio=self.audio_cry_min_band_ratio,
-        )
-        self.log(
-            f"[哭声监听] 已开启：window={self.audio_cry_window_sec:.1f}s "
-            f"interval={self.audio_cry_interval_sec:.1f}s threshold={self.audio_cry_threshold:.2f}"
-        )
-        frame_cursor = self.mic.frames_written if self.mic else 0
-        buffer = np.zeros((0,), dtype=np.float32)
-        max_samples = int(DEFAULT_SAMPLE_RATE * self.audio_cry_window_sec)
-
-        while self.running_flag:
-            try:
-                await asyncio.sleep(self.audio_cry_interval_sec)
-                if not self.mic or not self.mic.is_running():
-                    frame_cursor = 0
-                    continue
-
-                chunk, frame_cursor = self.mic.read_since(
-                    frame_cursor,
-                    max_seconds=max(0.5, self.audio_cry_interval_sec + 0.4),
-                )
-                if chunk.size == 0:
-                    continue
-
-                buffer = np.concatenate([buffer, chunk.astype(np.float32, copy=False)])
-                if buffer.size > max_samples:
-                    buffer = buffer[-max_samples:]
-                if buffer.size < int(DEFAULT_SAMPLE_RATE * 1.2):
-                    continue
-
-                if self.is_speaking or self.in_conversation or self._playing_interrupt_prompt:
-                    self._audio_cry_candidate_count = 0
-                    continue
-
-                now = time.time()
-                if now - self._audio_cry_last_event_at < self.audio_cry_cooldown_sec:
-                    continue
-
-                result = detect_cry_sound(buffer, DEFAULT_SAMPLE_RATE, source="microphone")
-                if (
-                    self.audio_cry_debug_log_interval_sec > 0
-                    and now - self._audio_cry_last_diag_at >= self.audio_cry_debug_log_interval_sec
-                ):
-                    self._audio_cry_last_diag_at = now
-                    decision = evaluate_cry_sound_candidate(result, gate_config)
-                    if decision.too_quiet:
-                        self.log(
-                            f"[哭声监听] 输入过低，暂未收到可判断的哭声 "
-                            f"confidence={result.confidence:.3f} rms={result.rms:.4f} peak={result.peak:.4f} "
-                            f"weak_min_rms={self.audio_cry_weak_min_rms:.4f} weak_min_peak={self.audio_cry_weak_min_peak:.4f}"
-                        )
-                    else:
-                        failed = ",".join(decision.failed_gates) if decision.failed_gates else "none"
-                        self.log(
-                            f"[哭声监听] 监听中 confidence={result.confidence:.3f} "
-                            f"rms={result.rms:.4f} peak={result.peak:.4f} "
-                            f"band={result.cry_band_ratio:.3f} active={result.active_ratio:.3f} "
-                            f"gate={decision.mode or 'no'} failed={failed}"
-                        )
-
-                decision = evaluate_cry_sound_candidate(result, gate_config)
-                is_candidate = decision.is_candidate
-                if is_candidate:
-                    self._audio_cry_candidate_count += 1
-                    self.log(
-                        f"[哭声监听] 候选哭声 {self._audio_cry_candidate_count}/{self.audio_cry_confirmations} "
-                        f"mode={decision.mode} confidence={result.confidence:.3f} "
-                        f"rms={result.rms:.4f} peak={result.peak:.4f}"
-                    )
-                else:
-                    if self._audio_cry_candidate_count:
-                        self.log(f"[哭声监听] 候选中断 confidence={result.confidence:.3f}")
-                    self._audio_cry_candidate_count = 0
-
-                if self._audio_cry_candidate_count < self.audio_cry_confirmations:
-                    continue
-
-                self._audio_cry_candidate_count = 0
-                self._audio_cry_last_event_at = now
-                event = build_audio_cry_event(
-                    timestamp=now,
-                    metadata=result.to_event_metadata(),
-                    cry_gate=decision.mode,
-                )
-                self.log(f"[哭声监听] 已触发哭闹状态: confidence={result.confidence:.3f}")
-                try:
-                    self.cry_event_callback(event)
-                except Exception as e:
-                    self.log(f"[哭声监听] 发布事件失败: {e}")
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                self.log(f"[哭声监听] 循环异常: {e}")
-                await asyncio.sleep(1.0)
-
-    def _start_audio_cry_monitor_task(self) -> bool:
-        if not self.running_flag:
-            self.log("[哭声监听] 未启动：语音助手未运行")
-            return False
-        task = self._audio_cry_monitor_task
-        if task is not None and not task.done():
-            self.log("[哭声监听] 已在运行，跳过重复启动")
-            return True
-        self._audio_cry_monitor_task = asyncio.create_task(self._audio_cry_monitor_loop())
-        return True
-
-    def ensure_audio_cry_monitor(self):
-        loop = self.loop
-        if not loop or not loop.is_running():
-            self.log("[哭声监听] 暂无法启动：语音事件循环未就绪")
-            return False
-        try:
-            loop.call_soon_threadsafe(self._start_audio_cry_monitor_task)
-            return True
-        except Exception as e:
-            self.log(f"[哭声监听] 启动请求失败: {e}")
-            return False
-
     def start_thread(self):
         with self._thread_lock:
             if self._thread and self._thread.is_alive():
@@ -2282,7 +2118,6 @@ class IntegratedVoiceAssistant:
             self._refresh_identity_from_ui()
             await self._ensure_mic_running_async()
             asyncio.create_task(self._prewarm_tts_prompts())
-            self._start_audio_cry_monitor_task()
             self.loop.run_in_executor(self.io_executor, self._ensure_vad_model)
             await self._main_loop()
 

@@ -11,7 +11,7 @@ class BabyStateConfig:
     STATES = {
         "deep_sleep": {
             "name": "熟睡",
-            "emoji": "😴",
+            "emoji": "睡",
             "audio": {
                 "type": "tts",
                 "text": "宝宝正在熟睡，睡得很香甜呢",
@@ -27,7 +27,7 @@ class BabyStateConfig:
         
         "side_tummy_sleep": {
             "name": "侧睡趴睡",
-            "emoji": "🛌",
+            "emoji": "侧",
             "audio": {
                 "type": "tts",
                 "text": "宝宝正在侧睡或趴睡，请注意观察呼吸情况",
@@ -43,7 +43,7 @@ class BabyStateConfig:
         
         "just_wake_up": {
             "name": "刚睡醒",
-            "emoji": "🌅",
+            "emoji": "醒",
             "audio": {
                 "type": "tts",
                 "text": "宝宝刚睡醒，早上好呀小宝贝",
@@ -59,7 +59,7 @@ class BabyStateConfig:
         
         "sit_up": {
             "name": "坐起",
-            "emoji": "🧘",
+            "emoji": "坐",
             "audio": {
                 "type": "tts",
                 "text": "宝宝坐起来了，真棒，越来越厉害了",
@@ -75,7 +75,7 @@ class BabyStateConfig:
         
         "roll_over": {
             "name": "翻身",
-            "emoji": "🔄",
+            "emoji": "翻",
             "audio": {
                 "type": "tts",
                 "text": "宝宝翻身了，运动能力越来越强了",
@@ -91,7 +91,7 @@ class BabyStateConfig:
         
         "stand_up": {
             "name": "站立",
-            "emoji": "🧍",
+            "emoji": "站",
             "audio": {
                 "type": "tts",
                 "text": "宝宝站起来了，太棒了，要小心别摔倒哦",
@@ -107,7 +107,7 @@ class BabyStateConfig:
         
         "happy_play": {
             "name": "高兴玩耍",
-            "emoji": "�",
+            "emoji": "玩",
             "audio": {
                 "type": "tts",
                 "text": "宝宝玩得好开心呀，真可爱",
@@ -123,7 +123,7 @@ class BabyStateConfig:
         
         "crying": {
             "name": "哭闹",
-            "emoji": "😭",
+            "emoji": "哭",
             "audio": {
                 "type": "tts",
                 "text": "宝宝哭了，需要安抚一下",
@@ -140,7 +140,7 @@ class BabyStateConfig:
         
         "danger_action": {
             "name": "危险动作",
-            "emoji": "⚠️",
+            "emoji": "险",
             "audio": {
                 "type": "tts",
                 "text": "检测到危险动作，请立即查看宝宝情况",

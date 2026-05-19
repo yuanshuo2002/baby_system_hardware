@@ -229,7 +229,7 @@ def _resolve_device(args: argparse.Namespace) -> str:
     sources = discover_linux_video_sources()
     if sources:
         return sources[0]
-    return "/dev/video0"
+    raise SystemExit("No camera device configured or discovered; set --device or vision_api.camera_device.")
 
 
 def _parse_fps_list(raw: str) -> list[int]:

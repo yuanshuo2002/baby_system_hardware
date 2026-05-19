@@ -8,9 +8,11 @@ import time
 from pathlib import Path
 
 from agents.voice_agent import IntegratedVoiceAssistant
+from api_client import build_backend_api_client
+from api_result_dispatcher import ApiResultDispatcher
 from app.container import BabyAgentContainer
 from config.settings import LANGGRAPH_INPUT_CHANNEL
-from contracts import AudioCryEvent, VisionDetectionEvent
+from contracts import VisionDetectionEvent
 from core.script_runtime_config import configured_device_index, music_local_root, music_manifest_path
 
 PRIMARY_COLOR = "#F8C8DC"
@@ -33,6 +35,13 @@ class BabyAgentSystem:
         self.vision_api_client = self.api_services.vision_api_client
         self.radar_data_client = self.api_services.radar_data_client
         self.radar_enabled = self.api_services.radar_enabled
+        backend_api_cfg = (self.config.get("backend_api", {}) or {})
+        self.api_result_dispatcher = ApiResultDispatcher(
+            build_backend_api_client(self.config),
+            endpoint=str(backend_api_cfg.get("ai_result_endpoint", "/api/v1/sensor/detect") or "/api/v1/sensor/detect"),
+            max_queue_size=int(backend_api_cfg.get("queue_max_size", 64) or 64),
+            log_callback=self.ui_app.log_msg,
+        )
 
         self.voice_assistant = None
         self._voice_assistant_lock = threading.Lock()
@@ -47,6 +56,8 @@ class BabyAgentSystem:
 
         self.container.danger_callback.set_target(self._on_danger_detected)
         self.voice_agent.set_user_audio_interrupt_callback(self._interrupt_direct_user_audio)
+        if hasattr(self.video_agent, "set_ai_result_callback"):
+            self.video_agent.set_ai_result_callback(self.api_result_dispatcher.enqueue_ai_result)
     def _load_system_config(self):
         try:
             with open(self.config_path, "r", encoding="utf-8") as f:
@@ -71,28 +82,11 @@ class BabyAgentSystem:
         self.redis_client.publish(LANGGRAPH_INPUT_CHANNEL, event)
         self.ui_app.log_msg("[状态检测] 已交给 LangGraph 统一决策")
 
-    def _publish_audio_cry_event(self, event):
-        event = AudioCryEvent.from_mapping(event or {}).to_dict()
-        event.setdefault("timestamp", time.time())
-        self.ui_app.log_msg(
-            f"[哭声监听] 检测到婴儿哭声，confidence={event.get('confidence', 'n/a')}，已交给 LangGraph"
-        )
-        self.redis_client.publish(LANGGRAPH_INPUT_CHANNEL, event)
-
-    def ensure_audio_cry_monitor(self):
-        assistant = getattr(self, "voice_assistant", None)
-        if not assistant:
-            self.ui_app.log_msg("[哭声监听] 语音助手未启动，无法单独开启哭声监听")
-            return False
-        ok = bool(assistant.ensure_audio_cry_monitor())
-        if ok:
-            self.ui_app.log_msg("[哭声监听] 已确认后台监听任务")
-        return ok
-
     def _setup_agent_subscriptions(self):
         self.container.bind_redis_subscriptions()
 
     def _start_agent_threads(self):
+        self.api_result_dispatcher.start()
         self.voice_agent.start_thread()
         self.video_agent.start_thread()
         # 视觉分析列表不依赖语音助手，系统启动后即可轮询刷新UI
@@ -181,7 +175,6 @@ class BabyAgentSystem:
                     self.voice_agent.begin_user_task,
                     self.voice_agent.end_user_task,
                 ),
-                cry_event_callback=self._publish_audio_cry_event,
             )
 
             ui_id = self.ui_app.current_identity
@@ -613,6 +606,10 @@ class BabyAgentSystem:
                 self.video_agent.cleanup()
         except Exception as e:
             self.ui_app.log_msg(f"清理视频Agent时出错: {e}")
+        try:
+            self.api_result_dispatcher.stop()
+        except Exception as e:
+            self.ui_app.log_msg(f"停止后台API结果线程时出错: {e}")
         try:
             if hasattr(self.redis_client, "stop"):
                 self.redis_client.stop()

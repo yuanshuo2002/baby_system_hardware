@@ -60,8 +60,6 @@ def _open_camera(args: argparse.Namespace):
     vision_config = _load_vision_config()
     if args.camera_device:
         vision_config["camera_device"] = args.camera_device
-    elif args.camera_index is not None and "camera_device" not in vision_config:
-        vision_config["camera_index"] = args.camera_index
     vision_config["camera_width"] = args.width
     vision_config["camera_height"] = args.height
     vision_config["preview_fps"] = args.fps
@@ -120,7 +118,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if not cap or not cap.isOpened():
             if cap:
                 cap.release()
-            raise RuntimeError(f"camera open failed: source={args.camera_device or args.camera_index}")
+            raise RuntimeError(f"camera open failed: source={args.camera_device or vision_config.get('camera_device')}")
         for _ in range(max(0, args.warmup_frames)):
             cap.read()
 
@@ -195,7 +193,6 @@ def main() -> int:
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--fps", type=int, default=15)
     parser.add_argument("--camera-device", help="Camera device path or index. Defaults to config.json auto selection.")
-    parser.add_argument("--camera-index", type=int)
     parser.add_argument("--warmup-frames", type=int, default=3)
     parser.add_argument("--process-video-agent", action="store_true", help="Run VideoAgent.process_frame on each frame.")
     parser.add_argument("--realtime", action="store_true", help="Sleep to target FPS instead of running flat out.")

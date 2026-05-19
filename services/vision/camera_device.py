@@ -19,7 +19,6 @@ LogFunc = Callable[[str], None]
 @dataclass(frozen=True)
 class CameraOpenConfig:
     source: CameraSource | None = None
-    camera_index: int | None = None
     candidates: tuple[CameraSource, ...] = ()
     width: int = 640
     height: int = 480
@@ -41,7 +40,6 @@ class CameraOpenConfig:
 
         return cls(
             source=source,
-            camera_index=_coerce_int(cfg.get("camera_index"), default=None),
             candidates=tuple(
                 item
                 for item in (_coerce_source(value) for value in raw_candidates or ())
@@ -195,12 +193,6 @@ def _candidate_sources(config: CameraOpenConfig) -> list[CameraSource]:
     if config.source not in (None, "auto"):
         sources.append(config.source)
     sources.extend(config.candidates)
-
-    if config.camera_index is not None:
-        if platform.system().lower() == "linux":
-            sources.append(f"/dev/video{config.camera_index}")
-        else:
-            sources.append(config.camera_index)
 
     if config.auto_discover:
         sources.extend(discover_linux_video_sources())

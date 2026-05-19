@@ -12,6 +12,8 @@ import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
+from .text_overlay import resolve_cjk_font_path
+
 from contracts import VisionDetectionEvent
 from core.vision_state_classifier import CATEGORY_KEYWORDS, classify_baby_state
 from services.vision.camera_capture import VideoRecorder
@@ -462,7 +464,7 @@ class FaceRecognitionSystem:
         img_pil = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
         draw = ImageDraw.Draw(img_pil)
         try:
-            font = ImageFont.truetype("simhei.ttf", font_size)
+            font = ImageFont.truetype(resolve_cjk_font_path(), font_size)
         except Exception:
             font = ImageFont.load_default()
 

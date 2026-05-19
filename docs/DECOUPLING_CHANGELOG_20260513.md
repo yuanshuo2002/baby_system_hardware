@@ -1,5 +1,64 @@
 # 2026-05-13 解耦基础层变更记录
 
+## 2026-05-19 初步性能瘦身
+
+本次按 `RULES.md` 的边界做减法：不改 LangGraph 状态机，不动 Redis 事件总线，只把当前不用、还会占麦克风和 CPU 的旧运行项下线。
+
+- 删除音频哭声检测运行链路：`IntegratedVoiceAssistant` 不再创建哭声监听后台任务，`app/lifecycle.py` 不再注入哭声回调，UI 也不再在“开始监控”时补启动哭声监听。
+- 删除旧哭声检测配置入口：`config.json` 移除 `audio_cry_detection` 和 `script_defaults.cry_monitor_mic_check`，`AudioConfig` 不再读取这块配置。
+- 删除旧哭声检测服务导出：`services/audio/__init__.py` 不再导出 `build_audio_cry_event`，远端同步时会移除 `services/audio/cry_monitor.py`、`core/cry_sound_detector.py`、`scripts/cry_monitor_mic_check.py`。
+- 保留 `crying` 业务状态和现有 LangGraph/VideoAgent 状态契约，后续轻量哭声模型只需要按标准事件接入，不需要把检测逻辑塞进 Graph。
+- 摄像头旧入口也做清理：硬件测试脚本不再默认回退到 `/dev/video0`，压力测试移除 `camera_index` 参数，统一走 `camera_device`、`camera_candidates` 和自动发现服务。
+- 摄像头配置改成 `camera_device=auto`，因为 USB 摄像头在测试中发生过断开重枚举，固定 `/dev/video65` 会在节点变成 `/dev/video66` 后拖慢启动。
+
+结果：启动时少一个常驻音频检测循环，麦克风资源只留给语音助手当前链路；摄像头测试也不会再绕回旧的不可用设备。
+
+## 2026-05-19 唤醒麦克风配置修正
+
+现象：GUI 日志显示语音助手已启动，但唤醒“小宝助手”没反应，随后 `MicMonitor` 报 `Failed to read from device`。
+
+排查结果：
+- ALSA 能看到 USB Camera 麦克风，`arecord -D plughw:CARD=Camera,DEV=0` 可以录音。
+- PvRecorder 的设备序号和 ALSA/sounddevice 不一致，USB Camera 在 PvRecorder 里是 `index=4`。
+- 原配置 `voice.pv_device_index=0` 实际指向 `Monitor of Built-in Audio Stereo`，会复现读帧失败。
+
+改动：
+- `voice.pv_device_index` 改为 `4`，唤醒词监听走 USB Camera 麦克风。
+- `script_defaults.human_voice_command.device_index` 改为 `4`，保持音乐/语音命令脚本与主唤醒链路一致。
+- 不改 `audio_input.device_index=0`，它仍保留给 sounddevice/ALSA 语义下的 USB Camera 设备。
+
+边界：只改配置，不改 LangGraph、VoiceAgent、MicMonitor 结构。
+
+## 2026-05-19 重启后 PvRecorder 麦克风自动选择
+
+现象：远端重启后，PvRecorder 设备序号再次变化。之前能用的 `index=4` 变成 Monitor 设备，真实摄像头麦克风 `EMEET SmartCam S600` 变成 `index=0`。
+
+改动：
+- 新增 `services/audio/pv_device.py`，只负责按设备名称选择 PvRecorder 输入设备。
+- `VoiceAgent` 初始化 `MicMonitor` 前调用 `resolve_pvrecorder_device_index()`，优先匹配 `EMEET / SmartCam / USB Camera / Camera`，避开 `Monitor / Built-in / HDMI`。
+- `config.json` 将 `voice.pv_device_index` 改为 `-1`，并新增 `voice.pv_device_keywords`。以后重启导致序号变化时，主语音助手会按名称自动修正。
+- 新增 `tests/test_pv_device.py`，覆盖“配置 index 失效但摄像头麦克风换到 index 0”的场景。
+
+边界：设备选择逻辑放在 `services/audio`，`VoiceAgent` 只消费解析后的 index；不改 LangGraph、唤醒词算法、ASR、摄像头或 Redis。
+
+## 2026-05-19 GUI 中文与符号显示修正
+
+现象：远端 Linux 桌面上，视频识别叠加文字和部分 GUI 文案出现中文乱码、方框或符号不兼容。
+
+排查结果：
+- 视频识别叠字默认找 `simhei.ttf`，远端没有该字体时会退回 PIL 默认英文字体，中文容易显示成乱码/方框。
+- GUI 里大量控件指定 Windows 字体 `Microsoft YaHei`，Linux 端不稳定。
+- 部分 emoji 图标在当前桌面字体里支持不好，容易显示成缺字框。
+
+改动：
+- 新增 `ui/text_utils.py`，集中定义 Linux 可用中文字体 `WenQuanYi Zen Hei`，并提供 GUI 文本符号清洗。
+- `agents/ui_agent.py` 和 `ui/vision_panel.py` 的控件字体改用 `GUI_FONT_FAMILY`，日志框和状态文字会先清洗不兼容符号。
+- 视频叠字 `services/vision/text_overlay.py` 改为自动寻找中文字体，优先使用文泉驿、Droid/Noto CJK，避免中文识别说明乱码。
+- 旧的 `FaceRecognitionSystem.draw_multiline_text_cv()` 也改用同一套中文字体查找。
+- 状态模拟按钮不再使用 emoji，改为“睡/侧/醒/坐/翻/站/玩/哭/险”等稳定中文短标识。
+
+边界：只改显示层和状态按钮图标配置，不改识别 API、摄像头采集、LangGraph 状态机、Redis 事件结构。
+
 本文记录本次为后续项目整体解耦做的基础设施改动，方便后续调查问题、回溯设计意图和继续拆分模块。
 
 ## 修改目标
@@ -1007,3 +1066,37 @@ Redis 订阅关系保持不变：
 - 新增 `services/vision/camera_controls.py`，把自动曝光、亮度、增益、背光补偿这些 V4L2 控制放到独立服务里。
 - 新增 `scripts/camera_hardware_profile.py`，以后可以不打开 GUI，直接测试摄像头底层通道、OpenCV 读帧、grab 吞吐和曝光影响。
 - 保持边界：不改 LangGraph，不改 State，不改 Redis，不让硬件诊断脚本承担业务判断。
+
+## 2026-05-19 摄像头预览均衡档
+
+这次只调摄像头配置，不动状态机。
+
+- 将预览采集从 `640x480@3fps` 调整为 `1280x720@15fps`。
+- 实测完整 VideoAgent 入口实际约 `7.48 FPS`，慢帧 `0`。
+- 识别节流继续保持：预览重处理 `1fps`，动作识别最短间隔 `6s`，API 上传宽度 `480px`。
+- 目的：让桌面预览更清楚，同时不把识别 API、录制缓存和 UI 刷新一起拉满。
+- 保持边界：不改 LangGraph，不改 State，不改 Redis。
+
+## 2026-05-19 摄像头异步采集
+
+这次参考“采集线程 + 最新帧缓存”的思路，但按项目架构拆开做。
+
+- 新增 `services/vision/camera_stream.py`，专门负责摄像头异步采集。
+- UI 不再直接 `cap.read()`，只从服务里取最新帧。
+- 异步服务不排队攒帧，只保存最新一帧，识别或渲染跟不上就自然丢旧帧。
+- `VideoAgent` 继续负责识别业务入口和节流，不把识别逻辑写进摄像头服务。
+- 新增 `tests/test_camera_stream.py` 做最小验证。
+- 新增 `scripts/camera_stream_probe.py` 和 `scripts/ui_async_camera_smoke.py`，用于不手动点 GUI 也能复测摄像头异步链路。
+- GUI 短测里预览约 `12.3-13.8 FPS`，采集约 `7.5 FPS`，没有卡死。
+- 保持边界：不改 LangGraph，不改 State，不改 Redis。
+
+## 2026-05-19 语音输入设备检查
+
+这次只调整配置，不改语音识别业务逻辑。
+
+- 讯飞 WebSocket 鉴权通过。
+- 缓存样本音频听写成功，识别文本为“我在听您说。”。
+- 默认输入设备 `-1` 采集强度过低，几乎没有声音输入。
+- USB Camera 麦克风设备 `0` 有实际输入，`rms/peak` 明显正常。
+- 将 `voice.pv_device_index`、`audio_input.device_index`、`script_defaults.human_voice_command.device_index`、`script_defaults.cry_monitor_mic_check.device_index` 统一为 `0`，让主语音助手和检测脚本默认走 USB Camera 麦克风。
+- 保持边界：不改 LangGraph，不改 State，不改 Redis，不改 ASR 调用逻辑。

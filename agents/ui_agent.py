@@ -13,7 +13,9 @@ from pathlib import Path
 from config.settings import SOOTHING_COMMANDS_CHANNEL, LANGGRAPH_INPUT_CHANNEL
 from config.baby_state_config import BabyStateConfig
 from contracts import BabyStateEvent, SoothingCommand
-from services.vision.camera_device import CameraOpenConfig, open_camera_capture
+from services.vision.camera_device import CameraOpenConfig
+from services.vision.camera_stream import LatestFrameVideoStream
+from ui.text_utils import GUI_FONT_FAMILY, normalize_gui_text
 from ui.vision_panel import VisionPanelStyles, VisionPanelUpdater
 
 ctk.set_appearance_mode("Light")
@@ -49,7 +51,7 @@ class SmartCribApp(ctk.CTk):
         self.resizable(True, True)
 
         self.is_monitoring = False
-        self.video_cap = None
+        self.video_stream = None
         self.voice_assistant = None
         self.start_time = None
         self.redis_client = None
@@ -60,7 +62,7 @@ class SmartCribApp(ctk.CTk):
         self._music_voice_tip_close_job = None
         self._music_voice_tip_textbox = None
         self._video_thread = None
-        self._video_cap_lock = threading.Lock()
+        self._video_stream_lock = threading.Lock()
         self._video_capture_opening = False
         self._video_camera_config = CameraOpenConfig()
         self._video_width = 640
@@ -163,7 +165,7 @@ class SmartCribApp(ctk.CTk):
         self.title_label = ctk.CTkLabel(
             self.header_frame,
             text="智能婴儿监护助手",
-            font=("Microsoft YaHei", 24, "bold"),
+            font=(GUI_FONT_FAMILY, 24, "bold"),
             text_color=MAIN_TEXT,
         )
         self.title_label.grid(row=0, column=0, sticky="w", padx=0)
@@ -171,7 +173,7 @@ class SmartCribApp(ctk.CTk):
         self.status_info_label = ctk.CTkLabel(
             self.header_frame,
             text="系统就绪",
-            font=("Microsoft YaHei", 12, "bold"),
+            font=(GUI_FONT_FAMILY, 12, "bold"),
             text_color=SECONDARY_TEXT,
         )
         self.status_info_label.grid(row=1, column=0, sticky="w", padx=0, pady=(5, 10))
@@ -181,9 +183,9 @@ class SmartCribApp(ctk.CTk):
 
         self.music_manager_btn = ctk.CTkButton(
             header_actions,
-            text="🎵 音乐管理",
+            text="音乐管理",
             command=self.open_music_manager,
-            font=("Microsoft YaHei", 13, "bold"),
+            font=(GUI_FONT_FAMILY, 13, "bold"),
             fg_color=SECONDARY_COLOR,
             hover_color="#A9DCD7",
             text_color="#5A5A5A",
@@ -197,7 +199,7 @@ class SmartCribApp(ctk.CTk):
             header_actions,
             text="?",
             command=self.toggle_music_voice_tips,
-            font=("Microsoft YaHei", 14, "bold"),
+            font=(GUI_FONT_FAMILY, 14, "bold"),
             fg_color="#FFFFFF",
             hover_color="#FFF3BF",
             text_color=MAIN_TEXT,
@@ -211,9 +213,9 @@ class SmartCribApp(ctk.CTk):
 
         self.monitor_btn = ctk.CTkButton(
             header_actions,
-            text="▶ 开始监控",
+            text="开始监控",
             command=self.toggle_monitoring,
-            font=("Microsoft YaHei", 14, "bold"),
+            font=(GUI_FONT_FAMILY, 14, "bold"),
             fg_color=PRIMARY_COLOR,
             hover_color="#F0B8CD",
             text_color="#5A5A5A",
@@ -247,7 +249,7 @@ class SmartCribApp(ctk.CTk):
         self.video_label = ctk.CTkLabel(
             self.video_frame,
             text="需要摄像头权限点击右上角 '开始监控'",
-            font=("Microsoft YaHei", 14),
+            font=(GUI_FONT_FAMILY, 14),
             text_color=SECONDARY_TEXT,
             width=640,
             height=480,
@@ -265,8 +267,8 @@ class SmartCribApp(ctk.CTk):
 
         self.radar_title = ctk.CTkLabel(
             self.radar_frame,
-            text="📡 毫米波雷达 (实时数据)",
-            font=("Microsoft YaHei", 14, "bold"),
+            text="毫米波雷达 (实时数据)",
+            font=(GUI_FONT_FAMILY, 14, "bold"),
             text_color=MAIN_TEXT,
         )
         self.radar_title.pack(anchor="w", padx=20, pady=10)
@@ -284,11 +286,11 @@ class SmartCribApp(ctk.CTk):
         # 数据标签
         self.radar_data_labels = {}
         data_items = [
-            ("heart_rate", "❤️ 心率", "--"),
-            ("breath_rate", "💨 呼吸率", "--"),
-            ("distance", "📏 距离", "-- cm"),
-            ("movement", "🏃 运动状态", "静止"),
-            ("presence", "👤 存在状态", "无人")
+            ("heart_rate", "心率", "--"),
+            ("breath_rate", "呼吸率", "--"),
+            ("distance", "距离", "-- cm"),
+            ("movement", "运动状态", "静止"),
+            ("presence", "存在状态", "无人")
         ]
 
         for i, (key, label, default) in enumerate(data_items):
@@ -300,14 +302,14 @@ class SmartCribApp(ctk.CTk):
             ctk.CTkLabel(
                 item_frame,
                 text=label,
-                font=("Microsoft YaHei", 11, "bold"),
+                font=(GUI_FONT_FAMILY, 11, "bold"),
                 text_color=MAIN_TEXT
             ).grid(row=0, column=0, sticky="w")
 
             value_label = ctk.CTkLabel(
                 item_frame,
                 text=default,
-                font=("Microsoft YaHei", 12, "bold"),
+                font=(GUI_FONT_FAMILY, 12, "bold"),
                 text_color=MAIN_TEXT
             )
             value_label.grid(row=0, column=1, sticky="e")
@@ -316,14 +318,14 @@ class SmartCribApp(ctk.CTk):
         # 状态指示
         self.radar_status_label = ctk.CTkLabel(
             self.radar_data_frame,
-            text="📶 数据加载中...",
-            font=("Microsoft YaHei", 10),
+            text="数据加载中...",
+            font=(GUI_FONT_FAMILY, 10),
             text_color=SECONDARY_TEXT
         )
         self.radar_status_label.pack(anchor="center", pady=(10, 5))
 
         self._setup_voice_identity_block()
-        
+
         # 新增: 婴儿状态模拟按钮区域
         self._setup_baby_state_simulation_block()
 
@@ -339,8 +341,8 @@ class SmartCribApp(ctk.CTk):
 
         identity_header = ctk.CTkLabel(
             self.voice_identity_frame,
-            text="🎤 语音身份",
-            font=("Microsoft YaHei", 11, "bold"),
+            text="语音身份",
+            font=(GUI_FONT_FAMILY, 11, "bold"),
             text_color=MAIN_TEXT,
         )
         identity_header.pack(anchor="w", padx=10, pady=(8, 5))
@@ -349,9 +351,9 @@ class SmartCribApp(ctk.CTk):
         self.current_identity = "nanny"
 
         identities = [
-            ("👩‍🍼 智能保姆", "nanny"),
-            ("👩 母亲", "mother"),
-            ("👨 父亲", "father"),
+            ("智能保姆", "nanny"),
+            ("母亲", "mother"),
+            ("父亲", "father"),
         ]
 
         btn_container = ctk.CTkFrame(self.voice_identity_frame, fg_color="transparent")
@@ -362,7 +364,7 @@ class SmartCribApp(ctk.CTk):
                 btn_container,
                 text=btn_text,
                 command=lambda id=identity_id: self._switch_identity(id),
-                font=("Microsoft YaHei", 10, "bold"),
+                font=(GUI_FONT_FAMILY, 10, "bold"),
                 fg_color=PRIMARY_COLOR if identity_id == "nanny" else "transparent",
                 border_width=1,
                 border_color=BORDER_COLOR,
@@ -380,9 +382,9 @@ class SmartCribApp(ctk.CTk):
 
         self.music_voice_btn = ctk.CTkButton(
             music_ctl,
-            text="🎙️ 音乐语音",
+            text="音乐语音",
             command=self.toggle_music_voice_control,
-            font=("Microsoft YaHei", 10, "bold"),
+            font=(GUI_FONT_FAMILY, 10, "bold"),
             fg_color=ACCENT_COLOR,
             hover_color="#FFEB85",
             text_color=MAIN_TEXT,
@@ -403,15 +405,15 @@ class SmartCribApp(ctk.CTk):
         ctk.CTkLabel(
             music_player_row,
             text="播放器（顺序：learn → play → sleep，与语音「上一首/下一首」一致）",
-            font=("Microsoft YaHei", 9),
+            font=(GUI_FONT_FAMILY, 9),
             text_color=PLAYER_ROW_LABEL_TEXT,
         ).pack(side="left", padx=(8, 8), pady=6)
         ctk.CTkButton(
             music_player_row,
-            text="⏮ 上一首",
+            text="上一首",
             width=86,
             height=28,
-            font=("Microsoft YaHei", 10, "bold"),
+            font=(GUI_FONT_FAMILY, 10, "bold"),
             fg_color=PLAYER_BTN_SIDE_FG,
             hover_color=PLAYER_BTN_SIDE_HOVER,
             text_color=PLAYER_BTN_TEXT,
@@ -422,7 +424,7 @@ class SmartCribApp(ctk.CTk):
             text="⏯ 暂停/播放",
             width=102,
             height=28,
-            font=("Microsoft YaHei", 10, "bold"),
+            font=(GUI_FONT_FAMILY, 10, "bold"),
             fg_color=PLAYER_BTN_CENTER_FG,
             hover_color=PLAYER_BTN_CENTER_HOVER,
             text_color=PLAYER_BTN_TEXT,
@@ -430,10 +432,10 @@ class SmartCribApp(ctk.CTk):
         ).pack(side="left", padx=2, pady=6)
         ctk.CTkButton(
             music_player_row,
-            text="下一首 ⏭",
+            text="下一首",
             width=86,
             height=28,
-            font=("Microsoft YaHei", 10, "bold"),
+            font=(GUI_FONT_FAMILY, 10, "bold"),
             fg_color=PLAYER_BTN_SIDE_FG,
             hover_color=PLAYER_BTN_SIDE_HOVER,
             text_color=PLAYER_BTN_TEXT,
@@ -486,15 +488,15 @@ class SmartCribApp(ctk.CTk):
 
         simulation_header = ctk.CTkLabel(
             simulation_frame,
-            text="🎮 婴儿状态模拟 (开发测试用)",
-            font=("Microsoft YaHei", 11, "bold"),
+            text="婴儿状态模拟 (开发测试用)",
+            font=(GUI_FONT_FAMILY, 11, "bold"),
             text_color=MAIN_TEXT,
         )
         simulation_header.pack(anchor="w", padx=10, pady=(8, 5))
 
         # 获取所有状态配置
         all_states = BabyStateConfig.get_all_states()
-        
+
         # 创建滚动区域以容纳多个按钮
         scroll_container = ctk.CTkScrollableFrame(
             simulation_frame,
@@ -507,13 +509,13 @@ class SmartCribApp(ctk.CTk):
         for state_id in all_states:
             state_config = BabyStateConfig.get_state_config(state_id)
             state_name = state_config.get("name", state_id)
-            state_emoji = state_config.get("emoji", "🏃")
-            
+            state_emoji = state_config.get("emoji", "状态")
+
             btn = ctk.CTkButton(
                 scroll_container,
                 text=f"{state_emoji} {state_name}",
                 command=lambda sid=state_id: self._simulate_baby_state(sid),
-                font=("Microsoft YaHei", 10),
+                font=(GUI_FONT_FAMILY, 10),
                 fg_color=ACCENT_COLOR,
                 hover_color="#FFEB85",
                 text_color=MAIN_TEXT,
@@ -537,15 +539,15 @@ class SmartCribApp(ctk.CTk):
         status_title = ctk.CTkLabel(
             self.status_card,
             text="系统状态",
-            font=("Microsoft YaHei", 16, "bold"),
+            font=(GUI_FONT_FAMILY, 16, "bold"),
             text_color=MAIN_TEXT,
         )
         status_title.pack(anchor="w", padx=20, pady=(15, 5))
 
         self.status_main_label = ctk.CTkLabel(
             self.status_card,
-            text="💤 睡眠中",
-            font=("Microsoft YaHei", 24, "bold"),
+            text="睡眠中",
+            font=(GUI_FONT_FAMILY, 24, "bold"),
             text_color=SUCCESS_COLOR,
         )
         self.status_main_label.pack(anchor="w", padx=20, pady=10)
@@ -553,7 +555,7 @@ class SmartCribApp(ctk.CTk):
         self.status_detail_label = ctk.CTkLabel(
             self.status_card,
             text="宝宝正在安静睡眠",
-            font=("Microsoft YaHei", 14),
+            font=(GUI_FONT_FAMILY, 14),
             text_color=SECONDARY_TEXT,
         )
         self.status_detail_label.pack(anchor="w", padx=20, pady=(0, 15))
@@ -570,8 +572,8 @@ class SmartCribApp(ctk.CTk):
 
         vision_title = ctk.CTkLabel(
             self.vision_card,
-            text="👁️ 视觉分析",
-            font=("Microsoft YaHei", 16, "bold"),
+            text="视觉分析",
+            font=(GUI_FONT_FAMILY, 16, "bold"),
             text_color=MAIN_TEXT,
         )
         vision_title.pack(anchor="w", padx=20, pady=(15, 5))
@@ -613,7 +615,7 @@ class SmartCribApp(ctk.CTk):
         log_title = ctk.CTkLabel(
             self.log_card,
             text="系统日志",
-            font=("Microsoft YaHei", 16, "bold"),
+            font=(GUI_FONT_FAMILY, 16, "bold"),
             text_color=MAIN_TEXT,
         )
         log_title.pack(anchor="w", padx=20, pady=(15, 5))
@@ -622,7 +624,7 @@ class SmartCribApp(ctk.CTk):
             self.log_card,
             fg_color=MAIN_BACKGROUND,
             text_color=MAIN_TEXT,
-            font=("Microsoft YaHei", 12),
+            font=(GUI_FONT_FAMILY, 12),
             corner_radius=8,
             border_width=1,
             border_color=BORDER_COLOR,
@@ -635,6 +637,7 @@ class SmartCribApp(ctk.CTk):
         now = datetime.now()
         time_str = now.strftime("%H:%M:%S")
         self._append_runtime_log(now.strftime("%Y-%m-%d %H:%M:%S"), msg)
+        display_msg = normalize_gui_text(msg)
 
         def _update():
             try:
@@ -643,7 +646,7 @@ class SmartCribApp(ctk.CTk):
                         at_bottom = self.log_textbox.yview()[1] >= 0.98
                     except Exception:
                         at_bottom = True
-                    self.log_textbox.insert("end", f"[{time_str}] {msg}\n")
+                    self.log_textbox.insert("end", f"[{time_str}] {display_msg}\n")
                     if at_bottom:
                         self.log_textbox.see("end")
             except Exception:
@@ -656,7 +659,7 @@ class SmartCribApp(ctk.CTk):
 
     def update_vision_data(self, vision_items: list):
         """更新视觉数据展示区域
-        
+
         Args:
             vision_items: 视觉数据列表，每项包含 id, imgcontent, timestamp, imgurl, videofile
         """
@@ -691,10 +694,10 @@ class SmartCribApp(ctk.CTk):
         except Exception:
             with self._vision_ui_lock:
                 self._vision_update_after_id = None
-    
+
     def update_radar_data(self, radar_data: dict):
         """更新雷达数据展示
-        
+
         Args:
             radar_data: 雷达数据字典
         """
@@ -715,68 +718,72 @@ class SmartCribApp(ctk.CTk):
             heart_rate = radar_data.get('heart_rate')
             if heart_rate is not None:
                 self.radar_data_labels['heart_rate'].configure(text=f"{heart_rate} BPM")
-            
+
             # 更新呼吸率
             breath_rate = radar_data.get('breath_rate')
             if breath_rate is not None:
                 self.radar_data_labels['breath_rate'].configure(text=f"{breath_rate} RPM")
-            
+
             # 更新距离
             distance = radar_data.get('distance')
             if distance is not None:
                 self.radar_data_labels['distance'].configure(text=f"{distance} cm")
-            
+
             # 更新运动状态
             movement = radar_data.get('movement')
             if movement is not None:
                 movement_text = "运动" if movement > 1 else "静止"
                 self.radar_data_labels['movement'].configure(text=movement_text)
-            
+
             # 更新存在状态
             presence = radar_data.get('presence')
             if presence is not None:
                 presence_text = "有人" if presence == 1 else "无人"
                 self.radar_data_labels['presence'].configure(text=presence_text)
-            
+
             # 检查数据是否为历史数据
             is_historical = radar_data.get('is_historical', False)
             timestamp = radar_data.get('timestamp', '')
-            
+
             # 更新标题
             if is_historical:
                 self.radar_title.configure(
-                    text=f"📡 毫米波雷达 (历史数据)",
+                    text=f"毫米波雷达 (历史数据)",
                     text_color=WARNING_COLOR
                 )
                 self.radar_status_label.configure(
-                    text=f"📶 历史数据 ({timestamp})\n⚠️ 数据可能不是实时的",
+                    text=f"历史数据 ({timestamp})\n数据可能不是实时的",
                     text_color=WARNING_COLOR,
                     justify="center"
                 )
             else:
                 self.radar_title.configure(
-                    text="📡 毫米波雷达 (实时数据)",
+                    text="毫米波雷达 (实时数据)",
                     text_color=MAIN_TEXT
                 )
                 self.radar_status_label.configure(
-                    text="📶 实时数据",
+                    text="实时数据",
                     text_color=SUCCESS_COLOR
                 )
-        
+
         self.after(0, _update)
 
     def update_status_ui(self, status_text, color):
-        self.after(0, lambda: self.status_main_label.configure(text=status_text, text_color=color))
+        safe_status = normalize_gui_text(status_text)
+        self.after(0, lambda: self.status_main_label.configure(text=safe_status, text_color=color))
 
         detail_map = {
-            "💤 睡眠中": "系统处于待机状态",
-            "👂 聆听指令...": "正在等待您的指令",
-            "🧠 思考中...": "正在处理您的请求",
-            "🔊 回复中...": "正在播放回复",
-            "🛡️ 监控/待机": "系统处于待机状态",
+            "睡眠中": "系统处于待机状态",
+            "聆听指令...": "正在等待您的指令",
+            "思考中...": "正在处理您的请求",
+            "回复中...": "正在播放回复",
+            "监控/待机": "系统处于待机状态",
         }
 
-        detail = detail_map.get(status_text, "系统运行中")
+        compact_status = safe_status
+        for prefix in ("[睡眠] ", "[聆听] ", "[思考] ", "[回复] ", "[监控] "):
+            compact_status = compact_status.replace(prefix, "")
+        detail = detail_map.get(compact_status, "系统运行中")
         self.after(0, lambda: self.status_detail_label.configure(text=detail))
 
     def open_music_manager(self):
@@ -812,7 +819,7 @@ class SmartCribApp(ctk.CTk):
             if self._system.is_music_voice_control_running():
                 self._system.stop_music_voice_control()
                 if hasattr(self, "music_voice_btn"):
-                    self.music_voice_btn.configure(text="🎙️ 音乐语音", fg_color=ACCENT_COLOR)
+                    self.music_voice_btn.configure(text="音乐语音", fg_color=ACCENT_COLOR)
             elif uni and merged_visual:
                 self._system.stop_music_voice_control()
             else:
@@ -870,7 +877,7 @@ class SmartCribApp(ctk.CTk):
         ctk.CTkLabel(
             title_row,
             text="音乐语音指令 Tips",
-            font=("Microsoft YaHei", 14, "bold"),
+            font=(GUI_FONT_FAMILY, 14, "bold"),
             text_color=MAIN_TEXT,
         ).pack(side="left")
 
@@ -915,7 +922,7 @@ class SmartCribApp(ctk.CTk):
 
         text_box = ctk.CTkTextbox(
             bubble,
-            font=("Microsoft YaHei", 12),
+            font=(GUI_FONT_FAMILY, 12),
             text_color=MAIN_TEXT,
             fg_color="#FFF9F0",
             border_width=1,
@@ -1051,17 +1058,13 @@ class SmartCribApp(ctk.CTk):
                 self.log_msg("语音助手正在启动中，跳过重复启动")
             else:
                 self.log_msg("语音助手已启动，跳过")
-                try:
-                    self._system.ensure_audio_cry_monitor()
-                except Exception as e:
-                    self.log_msg(f"[哭声监听] 确认后台任务失败: {e}")
             self.log_msg("✅ 监控已启动")
 
         else:
             self.is_monitoring = False
             self._video_stopping = True
             self.monitor_btn.configure(
-                text="▶ 开始监控",
+                text="开始监控",
                 fg_color=SECONDARY_COLOR,
                 hover_color="#00a896"
             )
@@ -1070,18 +1073,18 @@ class SmartCribApp(ctk.CTk):
             self.video_label.configure(image=None, text="")
 
             self.log_msg("监控画面已停止，后台语音服务保持运行。")
-            self.update_status_ui("💤 睡眠中", SUCCESS_COLOR)
+            self.update_status_ui("睡眠中", SUCCESS_COLOR)
 
     def _release_video_capture_async(self):
         self._video_capture_opening = False
 
         def _release():
             try:
-                with self._video_cap_lock:
-                    cap = self.video_cap
-                    self.video_cap = None
-                if cap:
-                    cap.release()
+                with self._video_stream_lock:
+                    stream = self.video_stream
+                    self.video_stream = None
+                if stream:
+                    stream.stop()
             except Exception as e:
                 self.log_msg(f"释放摄像头失败: {e}")
             finally:
@@ -1096,18 +1099,21 @@ class SmartCribApp(ctk.CTk):
         self.video_label.configure(text="摄像头启动中...")
 
         def _open_camera():
-            cap = None
+            stream = None
             try:
-                result = open_camera_capture(self._video_camera_config, log=self.log_msg)
-                cap = result.capture
+                stream = LatestFrameVideoStream.open(
+                    self._video_camera_config,
+                    log=self.log_msg,
+                ).start()
+                result = stream.result
                 self._video_width = result.width or self._video_width
                 self._video_height = result.height or self._video_height
-                with self._video_cap_lock:
-                    old_cap = self.video_cap
-                    self.video_cap = cap
-                if old_cap:
+                with self._video_stream_lock:
+                    old_stream = self.video_stream
+                    self.video_stream = stream
+                if old_stream:
                     try:
-                        old_cap.release()
+                        old_stream.stop()
                     except Exception:
                         pass
                 self._video_capture_opening = False
@@ -1115,7 +1121,7 @@ class SmartCribApp(ctk.CTk):
                 self._video_slow_frames = 0
                 self._video_frames_seen = 0
                 self.log_msg(
-                    "✅ 摄像头已打开："
+                    "✅ 异步摄像头已打开："
                     f"{result.source_label} "
                     f"{self._video_width}x{self._video_height}@{self._video_target_fps}fps"
                 )
@@ -1123,16 +1129,16 @@ class SmartCribApp(ctk.CTk):
                     self._video_thread = threading.Thread(target=self.video_loop, daemon=True, name="CameraPreviewThread")
                     self._video_thread.start()
             except Exception as e:
-                if cap:
+                if stream:
                     try:
-                        cap.release()
+                        stream.stop()
                     except Exception:
                         pass
                 self._video_capture_opening = False
                 self.is_monitoring = False
                 try:
                     self.after(0, lambda: self.monitor_btn.configure(
-                        text="▶ 开始监控",
+                        text="开始监控",
                         fg_color=SECONDARY_COLOR,
                         hover_color="#00a896",
                     ))
@@ -1171,21 +1177,18 @@ class SmartCribApp(ctk.CTk):
             frame_start = time.perf_counter()
             update_reserved = False
             try:
-                with self._video_cap_lock:
-                    cap = self.video_cap
+                with self._video_stream_lock:
+                    stream = self.video_stream
                     opening = self._video_capture_opening
-                if not cap:
+                if not stream:
                     if opening:
                         time.sleep(0.05)
                         continue
                     break
-                if not cap.isOpened():
+                if not stream.is_opened():
                     break
-                with self._video_cap_lock:
-                    if cap is not self.video_cap:
-                        continue
-                    ret, frame = cap.read()
-                if not ret or frame is None:
+                frame = stream.read(wait_timeout_sec=0.2)
+                if frame is None:
                     time.sleep(0.03)
                     continue
 
@@ -1261,10 +1264,15 @@ class SmartCribApp(ctk.CTk):
                 if now - self._video_last_perf_log >= 10.0:
                     fps = self._video_frames_seen / max(0.001, now - self._video_last_perf_log)
                     slow = self._video_slow_frames
+                    capture_stats = stream.stats()
                     self._video_frames_seen = 0
                     self._video_slow_frames = 0
                     self._video_last_perf_log = now
-                    self.log_msg(f"[摄像头] 预览约 {fps:.1f} FPS，慢帧 {slow} 次/10s")
+                    self.log_msg(
+                        f"[摄像头] 预览约 {fps:.1f} FPS，"
+                        f"采集约 {capture_stats.fps:.1f} FPS，"
+                        f"慢帧 {slow} 次/10s"
+                    )
             except Exception as e:
                 if update_reserved:
                     with self._video_update_lock:
@@ -1349,14 +1357,14 @@ class SmartCribApp(ctk.CTk):
     def _simulate_crying_event(self):
         """模拟婴儿哭泣事件(保留旧接口)"""
         self._simulate_baby_state("crying")
-    
+
     def _simulate_baby_state(self, state_id: str):
         """模拟婴儿状态事件"""
         state_config = BabyStateConfig.get_state_config(state_id)
         state_name = state_config.get("name", state_id) if state_config else state_id
-        
+
         self.log_msg(f"[UI] 模拟状态: {state_name} ({state_id})")
-        
+
         if hasattr(self, 'redis_client') and self.redis_client:
             event = BabyStateEvent(
                 state_id=state_id,
@@ -1402,7 +1410,7 @@ class SmartCribApp(ctk.CTk):
                 self.log_msg(f"❌ 雷达数据更新失败: {e}")
             # 每1秒更新一次
             self.after(1000, update_radar_data)
-        
+
         # 开始更新
         update_radar_data()
 

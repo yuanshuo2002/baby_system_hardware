@@ -57,7 +57,6 @@ class CameraDeviceConfigTests(unittest.TestCase):
         )
 
         self.assertEqual(config.source, "/dev/video65")
-        self.assertIsNone(config.camera_index)
         self.assertEqual(config.candidates, ("/dev/video31", 0))
         self.assertEqual(config.width, 1280)
         self.assertEqual(config.height, 240)
@@ -69,7 +68,6 @@ class CameraDeviceConfigTests(unittest.TestCase):
         config = CameraOpenConfig.from_vision_config({})
 
         self.assertIsNone(config.source)
-        self.assertIsNone(config.camera_index)
 
     def test_v4l2_list_parser_keeps_device_groups(self) -> None:
         output = """USB Camera: USB Camera (usb-xhci):

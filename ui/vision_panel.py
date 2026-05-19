@@ -7,18 +7,19 @@ from typing import Any
 import customtkinter as ctk
 
 from core.vision_state_classifier import classify_baby_state
+from ui.text_utils import GUI_FONT_FAMILY, normalize_gui_text
 
 
 CATEGORY_COLORS = {
-    "熟睡": ("💤 熟睡", "#E3F2FD", "#1976D2"),
-    "侧睡趴睡": ("🛏️ 侧睡/趴睡", "#FFF3E0", "#F57C00"),
-    "刚睡醒": ("👀 刚睡醒", "#E8F5E9", "#388E3C"),
-    "坐起": ("🧘 坐起", "#F3E5F5", "#7B1FA2"),
-    "翻身": ("🔄 翻身", "#ECEFF1", "#546E7A"),
-    "站立": ("🚶 站立", "#FFEBEE", "#D32F2F"),
-    "高兴玩耍": ("😊 高兴玩耍", "#FFF9C4", "#FBC02D"),
-    "哭闹": ("😢 哭闹", "#FFEBEE", "#D32F2F"),
-    "危险动作": ("⚠️ 危险动作", "#FFEBEE", "#D32F2F"),
+    "熟睡": ("熟睡", "#E3F2FD", "#1976D2"),
+    "侧睡趴睡": ("侧睡/趴睡", "#FFF3E0", "#F57C00"),
+    "刚睡醒": ("刚睡醒", "#E8F5E9", "#388E3C"),
+    "坐起": ("坐起", "#F3E5F5", "#7B1FA2"),
+    "翻身": ("翻身", "#ECEFF1", "#546E7A"),
+    "站立": ("站立", "#FFEBEE", "#D32F2F"),
+    "高兴玩耍": ("高兴玩耍", "#FFF9C4", "#FBC02D"),
+    "哭闹": ("哭闹", "#FFEBEE", "#D32F2F"),
+    "危险动作": ("危险动作", "#FFEBEE", "#D32F2F"),
 }
 
 CRITICAL_CATEGORIES = {"站立", "哭闹", "危险动作"}
@@ -77,7 +78,7 @@ class VisionItemSlot:
         self.time_label = ctk.CTkLabel(
             self.frame,
             text="--:--:--",
-            font=("Microsoft YaHei", 10),
+            font=(GUI_FONT_FAMILY, 10),
             text_color=styles.secondary_text,
             height=16,
         )
@@ -86,7 +87,7 @@ class VisionItemSlot:
         self.content_label = ctk.CTkLabel(
             self.frame,
             text="",
-            font=("Microsoft YaHei", 11, "bold"),
+            font=(GUI_FONT_FAMILY, 11, "bold"),
             text_color=styles.main_text,
             wraplength=300,
             justify="left",
@@ -97,7 +98,7 @@ class VisionItemSlot:
         self.category_label = ctk.CTkLabel(
             self.frame,
             text="",
-            font=("Microsoft YaHei", 9, "bold"),
+            font=(GUI_FONT_FAMILY, 9, "bold"),
             text_color=styles.secondary_text,
             fg_color="transparent",
             corner_radius=4,
@@ -115,7 +116,7 @@ class VisionItemSlot:
             return
 
         self.signature = signature
-        content = str(item.get("imgcontent") or "无描述")
+        content = normalize_gui_text(item.get("imgcontent") or "无描述")
         category = resolve_vision_category(item)
 
         self.time_label.configure(text=format_vision_timestamp(item.get("timestamp")))
@@ -124,7 +125,7 @@ class VisionItemSlot:
         if category in CATEGORY_COLORS:
             category_text, category_bg, category_fg = CATEGORY_COLORS[category]
             self.category_label.configure(
-                text=category_text,
+                text=normalize_gui_text(category_text),
                 fg_color=category_bg,
                 text_color=category_fg,
             )
@@ -162,7 +163,7 @@ class VisionPanelUpdater:
         self.empty_label = ctk.CTkLabel(
             parent,
             text="暂无视觉数据",
-            font=("Microsoft YaHei", 12),
+            font=(GUI_FONT_FAMILY, 12),
             text_color=styles.secondary_text,
         )
 

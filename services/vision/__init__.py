@@ -9,6 +9,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "CameraOpenResult": (".camera_device", "CameraOpenResult"),
     "CachedTextOverlayRenderer": (".text_overlay", "CachedTextOverlayRenderer"),
     "FaceRecognitionSystem": (".face_recognition", "FaceRecognitionSystem"),
+    "LatestFrameStats": (".camera_stream", "LatestFrameStats"),
+    "LatestFrameVideoStream": (".camera_stream", "LatestFrameVideoStream"),
     "RecognitionGateConfig": (".recognition_gate", "RecognitionGateConfig"),
     "RecognitionRequestGate": (".recognition_gate", "RecognitionRequestGate"),
     "VideoRecorder": (".camera_capture", "VideoRecorder"),

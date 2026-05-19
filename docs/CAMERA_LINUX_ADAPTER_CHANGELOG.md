@@ -1,5 +1,13 @@
 # 2026-05-18 摄像头 Linux 适配记录
 
+## 2026-05-19 旧摄像头入口清理
+
+- `CameraOpenConfig` 移除 `camera_index` 字段，运行链路统一使用 `camera_device`、`camera_candidates` 和 Linux 自动发现。
+- `scripts/camera_hardware_profile.py` 不再兜底打开 `/dev/video0`，没有配置或自动发现不到设备时直接报错，避免误打开 metadata/不可用节点。
+- `tests/stress_test.py` 移除 `--camera-index`，压力测试不再绕过摄像头适配层。
+- `config.json` 把 `camera_device` 改为 `auto`、清空固定候选设备；USB 摄像头断开重枚举后可以重新发现当前节点，不再长期卡住旧的 `/dev/video65`。
+- 保持 UI、VideoAgent、LangGraph、Redis 边界不变。
+
 目标：把 Linux 下的摄像头设备选择、V4L2 过滤、性能参数放进独立服务，避免 UI 直接硬编码 `cv2.VideoCapture(0)`。
 
 本次原因：
@@ -74,3 +82,48 @@
 - 新增 `services/vision/camera_controls.py`，只负责 V4L2 控制读取/设置/恢复，保持硬件控制与 UI/Agent 解耦。
 - 新增 `scripts/camera_hardware_profile.py`，用于非 GUI 环境下检查板卡、硬件加速通道、V4L2 流能力、OpenCV read/grab 吞吐和曝光影响。
 - 这个脚本不启动 GUI、不调用识别 API、不改 LangGraph/State/Redis。
+
+## 2026-05-19 预览清晰度和 FPS 均衡档
+
+现象：
+- 旧保护配置是 `640x480@3fps`，能稳，但预览容易显得糊，尤其在桌面窗口里被放大时更明显。
+- 摄像头硬件 MJPG 支持更高分辨率；OpenCV 当前瓶颈主要在 V4L2 读帧/CPU 解码，不是识别 API。
+
+测试：
+- `1280x720@15fps` 非 GUI 压力测试通过，实际约 `7.48 FPS`，慢帧 `0`。
+- `800x600` 和 `1280x720` 在当前 OpenCV 链路下吞吐接近，选择 `1280x720` 可以更明显改善预览清晰度。
+
+改动：
+- `config.json` 将摄像头预览采集从 `640x480@3fps` 调整为 `1280x720@15fps`。
+- 保留 `preview_processing_fps=1`、`recognition_interval_sec=6.0`、`api_frame_max_width=480`，只提高预览输入质量，不放大识别 API 压力。
+
+边界：
+- 不改 LangGraph。
+- 不改 State。
+- 不改 Redis。
+- 不把摄像头性能策略写进 UI 业务逻辑。
+
+## 2026-05-19 异步摄像头采集服务
+
+目标：
+- 避免 `cap.read()` 阻塞 UI 预览循环。
+- 避免识别或渲染跟不上时堆积帧，导致内存上涨或延迟越来越大。
+
+改动：
+- 新增 `services/vision/camera_stream.py`，提供 `LatestFrameVideoStream`。
+- 摄像头采集独立线程只保留“最新一帧”，不会建立无限队列。
+- UI 预览线程只从 `LatestFrameVideoStream.read()` 拿最新帧，再交给 `VideoAgent.process_frame()`。
+- `VideoAgent` 原有识别节流继续生效，识别慢时不影响底层采集持续刷新最新帧。
+- 新增 `tests/test_camera_stream.py`，验证异步流只保留最新帧并能正确释放资源。
+
+边界：
+- 不改 LangGraph。
+- 不改 State。
+- 不改 Redis。
+- 不把硬件读取、识别节流、UI 刷新揉成一个大函数。
+
+验证：
+- `scripts/camera_stream_probe.py --device /dev/video65 --width 1280 --height 720 --fps 15 --display-fps 15 --duration 8 --process-video-agent`
+- 异步采集约 `7.35 FPS`，UI 消费循环约 `14.71 FPS`，读帧失败 `0`。
+- 对照直读压力测试约 `7.49 FPS`，说明真实新帧上限仍受当前 OpenCV/V4L2 链路限制，但 UI 线程不再被摄像头 I/O 阻塞。
+- `scripts/ui_async_camera_smoke.py` 自动化 GUI 短测通过：预览约 `12.3-13.8 FPS`，采集约 `7.5 FPS`，慢帧 `0-1 次/10s`，程序正常清理退出。

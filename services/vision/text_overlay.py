@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -23,8 +25,8 @@ class TextOverlayCacheKey:
 class CachedTextOverlayRenderer:
     """Render recognition text once per change and reuse the raster overlay per frame."""
 
-    def __init__(self, font_path: str = "simhei.ttf", font_size: int = 40, max_lines: int = 3):
-        self.font_path = font_path
+    def __init__(self, font_path: str | None = None, font_size: int = 40, max_lines: int = 3):
+        self.font_path = font_path or resolve_cjk_font_path()
         self.font_size = int(font_size)
         self.max_lines = int(max_lines)
         self._font_cache: dict[int, Any] = {}
@@ -68,7 +70,11 @@ class CachedTextOverlayRenderer:
         try:
             font = ImageFont.truetype(self.font_path, font_size)
         except Exception:
-            font = ImageFont.load_default()
+            fallback_path = resolve_cjk_font_path()
+            try:
+                font = ImageFont.truetype(fallback_path, font_size)
+            except Exception:
+                font = ImageFont.load_default()
         self._font_cache[font_size] = font
         return font
 
@@ -120,3 +126,24 @@ class CachedTextOverlayRenderer:
             if current_line:
                 lines.append(current_line)
         return lines
+
+
+def resolve_cjk_font_path() -> str:
+    """Find a font that can render Chinese text on Linux/Windows."""
+
+    env_path = os.getenv("BABY_CJK_FONT_PATH", "").strip()
+    candidates = [
+        env_path,
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "simhei.ttf",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    return "simhei.ttf"
