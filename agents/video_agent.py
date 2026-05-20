@@ -79,7 +79,6 @@ class VideoAgent:
         self.log("VideoAgent initialized with FaceRecognitionSystem.")
         self._last_crying_event_timestamp = 0
         self._deduplication_interval = 1.0
-        self._ai_result_callback = None
 
     def log(self, message):
         text = f"[VideoAgent] {message}"
@@ -94,10 +93,6 @@ class VideoAgent:
 
     def log_msg(self, message):
         self.log(message)
-
-    def set_ai_result_callback(self, callback):
-        """Attach a queue dispatcher for backend API upload of stable AI results."""
-        self._ai_result_callback = callback
 
     def _handle_face_analysis_result(self, event_data):
         """摄像头动作识别结果直接进入 LangGraph，保留原来的后端保存/轮询链路。"""
@@ -115,18 +110,7 @@ class VideoAgent:
         )
         self.redis_client.publish(LANGGRAPH_INPUT_CHANNEL, event)
         self.log(f"Published camera action event to LangGraph: {event}")
-        self._enqueue_ai_result(event_data, event)
         return True
-
-    def _enqueue_ai_result(self, event_data, langgraph_event):
-        if not self._ai_result_callback:
-            return
-        payload = dict(event_data or {})
-        payload["langgraph_event"] = langgraph_event
-        try:
-            self._ai_result_callback(payload)
-        except Exception as exc:
-            self.log(f"后台API结果入队失败: {exc}")
 
     def _required_confirmations_for_category(self, category: str) -> int:
         base = self._state_confirmations.get(category, self._default_state_confirmations)

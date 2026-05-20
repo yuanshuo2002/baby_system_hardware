@@ -1100,3 +1100,21 @@ Redis 订阅关系保持不变：
 - USB Camera 麦克风设备 `0` 有实际输入，`rms/peak` 明显正常。
 - 将 `voice.pv_device_index`、`audio_input.device_index`、`script_defaults.human_voice_command.device_index`、`script_defaults.cry_monitor_mic_check.device_index` 统一为 `0`，让主语音助手和检测脚本默认走 USB Camera 麦克风。
 - 保持边界：不改 LangGraph，不改 State，不改 Redis，不改 ASR 调用逻辑。
+
+## 2026-05-20 毫米波雷达串口接入 GUI
+
+这次按 RULES.md 的边界接入毫米波硬件实时数据，不改 LangGraph，不让 GUI 直接操作串口。
+
+- 新增 adapters/radar_serial/，把 R60ABD1 串口读取、协议解析、最新数据缓存放到独立适配器里。
+- RadarSerialDataClient 保持和原 HTTP RadarDataClient 类似的 start/stop/is_running/get_last_data 接口，外层不用关心数据来自 HTTP 还是串口。
+- config.json 的 radar.source 改为 serial，serial_port 固定为实测可用的 /dev/ttyS8，波特率 115200。
+- core/external_api_services.py 只负责按配置选择串口或 HTTP 客户端；串口模式下服务诊断不再把雷达当 HTTP URL 去请求。
+- GUI 仍旧通过 radar_data_client.get_last_data() 更新界面，拿到的串口数据会标记 source=serial、is_historical=false。
+- 实测 /dev/ttyS8 可解析实时帧：14 帧、0 错误，心率/呼吸/距离/存在状态均有返回。
+## 2026-05-20 毫米波雷达上传 API 与接口工厂
+
+- 新增通用外部 API 工厂：后续真实接口统一走 `adapters/external_api`，不要把 `requests` 散写到 UI、Agent 或 LangGraph。
+- 新增毫米波雷达上传模块：串口采集只提交最新数据，后台 worker 按配置限频上传到 `/api/r60abd1/add`。
+- 雷达上传字段已按 APIfox 文档映射：`presence`、`movement`、`distance`、`motion_param`、三轴方向、呼吸、心率、`deviceid`。
+- 增加 `docs/API_INTEGRATION_GUIDE_20260520.md`，后续接入 API 按“配置 -> mapper -> endpoint/factory -> service 装配 -> 测试”的方式写。
+

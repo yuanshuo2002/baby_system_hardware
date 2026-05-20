@@ -37,6 +37,7 @@ dependencies = [
     "xfyunsdkspeech==0.0.4",
     # Spreadsheet conversion scripts
     "pandas==3.0.3",
+    "pyserial==3.5",
 ]
 
 [dependency-groups]

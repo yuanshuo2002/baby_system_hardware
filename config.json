@@ -157,7 +157,16 @@
     "unknown_person_alert_window_sec": 20
   },
   "radar": {
+    "source": "serial",
+    "serial_port": "/dev/ttyS8",
+    "baudrate": 115200,
     "api_url": "http://223.247.96.246:30006/api/r60abd1/get_by_deviceid/R60ABD1",
+    "upload_enabled": true,
+    "upload_url": "http://223.247.96.246:30006/api/r60abd1/add",
+    "upload_deviceid": "R60ABD2",
+    "upload_interval_sec": 5.0,
+    "upload_timeout_sec": 5.0,
+    "upload_error_log_interval_sec": 30.0,
     "enabled": true,
     "update_interval_sec": 5.0,
     "request_timeout_sec": 10.0,
@@ -165,15 +174,6 @@
     "historical_after_sec": 3600.0,
     "error_log_interval_sec": 30.0,
     "stop_join_timeout_sec": 2.0
-  },
-  "backend_api": {
-    "base_url": "",
-    "token": "",
-    "timeout_sec": 5,
-    "max_retries": 2,
-    "retry_sleep_sec": 0.3,
-    "ai_result_endpoint": "/api/v1/sensor/detect",
-    "queue_max_size": 64
   },
   "tts": {
     "api_url": "http://223.247.96.246:30028/v1/audio/generate_speech",
