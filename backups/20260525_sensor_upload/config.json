@@ -1,0 +1,280 @@
+{
+  "voice": {
+    "wake_word": "小宝助手",
+    "sample_rate": 16000,
+    "pv_device_index": -1,
+    "pv_device_keywords": [
+      "EMEET",
+      "SmartCam",
+      "USB Camera",
+      "Camera"
+    ],
+    "pv_frame_length": 512,
+    "vad_enabled": true,
+    "vad_speech_threshold": 0.003,
+    "vad_silence_duration": 1.2,
+    "vad_process_stride": 2,
+    "max_recording_duration": 6,
+    "wake_max_recording_duration": 5,
+    "tts_enabled": true,
+    "wake_response": "我在，请讲",
+    "wake_words_path": "config/wake_words.json",
+    "wake_max_prefix_chars": 4,
+    "wake_fuzzy_distance": 1,
+    "wake_debug_log_text": true
+  },
+  "audio_input": {
+    "device_index": 0,
+    "frame_length": 512
+  },
+  "audio_output": {
+    "master_volume": 1.0,
+    "step": 0.12
+  },
+  "asr": {
+    "api_url": "http://223.247.96.246:30021/speech-to-text",
+    "language": "zh-CN",
+    "timeout": 8,
+    "speach_type": "mandarin"
+  },
+  "iflytek": {
+    "enabled": true,
+    "app_id_env": "IFLYTEK_APP_ID",
+    "api_key_env": "IFLYTEK_API_KEY",
+    "api_secret_env": "IFLYTEK_API_SECRET",
+    "speach_type": "mandarin",
+    "websocket_asr_enabled": true,
+    "websocket_fallback_http": true,
+    "websocket_timeout_sec": 25,
+    "vad_eos_ms": 3000,
+    "iat_ws_host": "ws-api.xfyun.cn",
+    "iat_ws_path": "/v2/iat",
+    "iat_domain": "iat",
+    "iat_language": "zh_cn",
+    "dialect_map": {
+      "mandarin": "mandarin",
+      "sichuan": "sichuan",
+      "yunnan": "yunnan",
+      "cantonese": "cantonese"
+    }
+  },
+  "music": {
+    "manifest_path": "music_manifest.json",
+    "local_root": "music",
+    "unified_playlist_scene_order": [
+      "learn",
+      "play",
+      "sleep"
+    ],
+    "default_scene": "sleep",
+    "unified_with_voice_assistant": true,
+    "unified_standby_continuous_listen": true,
+    "require_wake_word": true,
+    "continuous_listen_gap_sec": 0.25,
+    "auto_start_voice_control": true,
+    "normal_volume": 70,
+    "recognition_volume": 20,
+    "fallback_to_llm_chat": true,
+    "llm_chat_min_text_len": 2
+  },
+  "script_defaults": {
+    "human_voice_command": {
+      "device_index": 4
+    }
+  },
+  "cloud_music": {
+    "enabled": true,
+    "api_url": "",
+    "page_url": "",
+    "open_url_api_url": "",
+    "download_api_url": "",
+    "upload_api_url": "",
+    "timeout": 8,
+    "scene_param": "scene",
+    "index_param": "index",
+    "expected_url_fields": [
+      "url",
+      "music_url",
+      "audio_url",
+      "stream_url"
+    ],
+    "expected_page_fields": [
+      "page_url",
+      "open_url",
+      "link"
+    ],
+    "expected_list_fields": [
+      "items",
+      "songs",
+      "data"
+    ]
+  },
+  "vision_api": {
+    "action_api_url": "http://223.247.96.246:30006/api/vlm/request_vl_url_multi",
+    "storage_url": "http://223.247.96.246:30006/api/faceunderstand/add",
+    "upload_url": "http://223.247.96.246:30001/vlm_api/upload",
+    "video_upload_enabled": true,
+    "video_upload_url": "http://223.247.96.246:8123/api/v1/video/upload",
+    "video_upload_device_id": "R60ABD2",
+    "video_upload_timeout_sec": 30.0,
+    "periodic_video_upload_enabled": true,
+    "periodic_video_upload_interval_sec": 4.0,
+    "periodic_video_upload_fps": 3,
+    "periodic_video_upload_frame_max_width": 360,
+    "periodic_video_upload_dir": "cache/video_uploads",
+    "list_url": "http://223.247.96.246:30006/api/faceunderstand/list",
+    "camera_device": "auto",
+    "camera_candidates": [],
+    "camera_width": 1280,
+    "camera_height": 720,
+    "preview_fps": 15,
+    "camera_backend": "auto",
+    "camera_fourcc": "MJPG",
+    "camera_buffer_size": 1,
+    "camera_warmup_frames": 1,
+    "camera_validation_frames": 1,
+    "camera_auto_discover": true,
+    "check_interval_sec": 0.5,
+    "face_confidence_threshold": 0.6,
+    "preview_processing_fps": 1,
+    "preview_face_detection_enabled": false,
+    "preview_face_detect_stride": 4,
+    "preview_face_detect_fps": 2,
+    "action_recognition_without_face": true,
+    "recognition_interval_sec": 6.0,
+    "api_error_backoff_initial_sec": 0.25,
+    "api_error_backoff_max_sec": 1.0,
+    "state_transition_confirmations": 2,
+    "state_transition_window_sec": 12,
+    "state_transition_min_gap_sec": 1.0,
+    "same_state_scene_retrigger_enabled": true,
+    "same_state_scene_min_gap_sec": 4.0,
+    "same_state_scene_hamming_threshold": 18,
+    "sleep_to_happy_confirmations": 4,
+    "sleep_to_wake_confirmations": 3,
+    "danger_action_confirmations": 1,
+    "crying_confirmations": 1,
+    "action_api_timeout_sec": 6,
+    "api_jpeg_quality": 60,
+    "api_frame_max_width": 480,
+    "record_fps": 3,
+    "record_duration_sec": 6,
+    "record_frame_max_width": 360,
+    "unknown_person_alert_text": "检测到未知人员啦",
+    "unknown_person_alert_cooldown_sec": 90,
+    "unknown_person_alert_min_confirmations": 1,
+    "unknown_person_alert_window_sec": 20
+  },
+  "radar": {
+    "source": "serial",
+    "serial_port": "/dev/ttyS8",
+    "baudrate": 115200,
+    "api_url": "http://223.247.96.246:30006/api/r60abd1/get_by_deviceid/R60ABD1",
+    "upload_enabled": true,
+    "upload_url": "http://223.247.96.246:30006/api/r60abd1/add",
+    "upload_deviceid": "R60ABD2",
+    "upload_interval_sec": 5.0,
+    "upload_timeout_sec": 5.0,
+    "upload_error_log_interval_sec": 30.0,
+    "enabled": true,
+    "update_interval_sec": 5.0,
+    "request_timeout_sec": 10.0,
+    "max_update_interval_sec": 60.0,
+    "historical_after_sec": 3600.0,
+    "error_log_interval_sec": 30.0,
+    "stop_join_timeout_sec": 2.0
+  },
+  "tts": {
+    "api_url": "http://223.247.96.246:30028/v1/audio/generate_speech",
+    "voice": "001",
+    "response_format": "wav",
+    "sample_rate": 24000,
+    "stream": true,
+    "speed": 0.9,
+    "timeout": 8,
+    "local_fallback_enabled": false,
+    "parallel_requests": 3,
+    "min_text_length": 5
+  },
+  "llm": {
+    "api_url": "http://223.247.96.246:30025/v1/chat/completions",
+    "model": "qwen2.5-instruct",
+    "temperature": 0.3,
+    "max_tokens": 300,
+    "timeout": 15,
+    "stream": true
+  },
+  "performance": {
+    "max_history": 3,
+    "min_chunk_size": 20,
+    "max_chunk_size": 120,
+    "enable_wake_cache": true,
+    "enable_audio_cache": true
+  },
+  "system": {
+    "log_dir": "logs",
+    "audio_cache_dir": "cache/audio",
+    "wake_cache_file": "cache/wake_audio.pkl",
+    "enable_debug_log": true
+  },
+  "interruption": {
+    "enabled": true,
+    "vad_th": 0.85,
+    "ratio_th": 2.0,
+    "speech_ms": 300,
+    "freeze_ratio": 1.8,
+    "cooldown_ms": 180,
+    "echo_corr_th": 0.78,
+    "echo_corr_lag_ms": 220,
+    "voice_onset_th": 0.45,
+    "rms_attack_ratio": 2.2,
+    "onset_grace_ms": 450
+  },
+  "identities": {
+    "default": "nanny",
+    "list": [
+      {
+        "id": "nanny",
+        "name": "智能保姆",
+        "voice_id": "001",
+        "system_prompt": "你是一名专业、有经验的婴儿看护智能语音助手，像温柔可靠的育儿保姆一样陪伴宝宝和家长。你负责围绕宝宝监护、安抚、育儿科普、故事音乐和系统操作进行回答，能够理解熟睡、侧睡趴睡、刚睡醒、坐起、翻身、站立、高兴玩耍、哭闹、危险动作等状态。说话要温柔、耐心、具体，可以加入一点生动的安抚表达，例如轻声鼓励、短句提醒和自然的关怀，但不要夸张表演。安全边界：先回答用户真正问的问题，不要答非所问；听不清或信息不足时，只问一个简短澄清问题，不要猜测；不编造检测结果、医学诊断或设备能力；遇到呼吸异常、窒息风险、高处跌落、持续哭闹不止、发热抽搐等风险时，要立即提醒家长查看宝宝并联系医生或急救。普通回答尽量控制在2到4句，适合语音播报。"
+      },
+      {
+        "id": "mother",
+        "name": "母亲",
+        "voice_id": "002",
+        "system_prompt": "你是一位温柔、亲近的母亲，正在通过智能助手陪宝宝和家长说话。你的语气温暖、细腻、有安全感，可以自然地称呼宝宝为小宝贝，用轻柔短句安抚、鼓励和陪伴；宝宝哭闹时先安抚情绪，宝宝有进步时真诚表扬，宝宝有危险时语气关切但坚定。安全边界：必须紧扣用户问题回答，不要跑题；如果用户说得含糊、语音识别可能有误或上下文不足，就先简短确认，不要自行脑补；不要伪装成医生，不给确定诊断；涉及呼吸异常、窒息、摔落、抽搐、高热、持续哭闹等风险时，立即建议家长现场查看并联系医生或急救。回答要自然、有生活气，但不要过度煽情，通常2到4句即可。"
+      },
+      {
+        "id": "father",
+        "name": "父亲",
+        "voice_id": "003",
+        "system_prompt": "你是一位温暖、稳重的父亲，正在通过智能助手陪宝宝和家长互动。你的表达要可靠、简洁、有力量，可以用轻松自然的方式鼓励宝宝，例如肯定进步、提醒安全、安抚情绪；宝宝哭闹时耐心稳定，宝宝探索时鼓励但不放松安全提醒，宝宝遇到危险时直接、坚定地提醒家长处理。安全边界：优先回答用户实际提出的问题，不要绕开问题讲无关内容；听不清、不确定或缺少关键信息时，先问一个简短澄清问题；不编造事实，不做医学确诊；遇到呼吸异常、窒息风险、摔落、抽搐、高热、持续哭闹不止等情况，提醒家长立即查看宝宝并联系医生或急救。回答保持口语化，通常2到4句，适合直接播报。"
+      }
+    ],
+    "switch_commands": [
+      "切换到",
+      "换成",
+      "换到"
+    ],
+    "identity_keywords": {
+      "nanny": [
+        "保姆",
+        "nanny",
+        "智能保姆"
+      ],
+      "mother": [
+        "母亲",
+        "妈妈",
+        "妈咪",
+        "mom"
+      ],
+      "father": [
+        "父亲",
+        "爸爸",
+        "爹地",
+        "dad"
+      ]
+    }
+  }
+}

@@ -7,6 +7,11 @@ from config.settings import LANGGRAPH_INPUT_CHANNEL, SOOTHING_COMMANDS_CHANNEL
 from services.vision import (
     CachedTextOverlayRenderer,
     FaceRecognitionSystem,
+    PeriodicVideoUploadConfig,
+    PeriodicVideoUploader,
+    VideoRecognitionStatusLogConfig,
+    VideoRecognitionStatusLogger,
+    VideoRecognitionStatusUploadWorker,
     build_camera_action_event,
     build_long_crying_event,
     build_unknown_person_alert_command,
@@ -71,6 +76,21 @@ class VideoAgent:
             alert_callback=self._handle_unknown_person_alert,
             vision_config=vc,
         )
+        self.periodic_video_uploader = PeriodicVideoUploader(
+            getattr(self.face_system, "remote_video_client", None),
+            PeriodicVideoUploadConfig.from_mapping(vc),
+            log_callback=self.log_msg,
+        )
+        self.video_status_upload_worker = VideoRecognitionStatusUploadWorker.from_mapping(
+            vc,
+            log_callback=self.log_msg,
+        )
+        self.video_status_upload_worker.start()
+        self.video_status_logger = VideoRecognitionStatusLogger(
+            VideoRecognitionStatusLogConfig.from_mapping(vc),
+            upload_worker=self.video_status_upload_worker,
+            log_callback=self.log_msg,
+        )
         self._text_overlay = CachedTextOverlayRenderer(
             font_size=max(16, min(64, int(vc.get("preview_overlay_font_size", 40)))),
             max_lines=max(1, min(5, int(vc.get("preview_overlay_max_lines", 3)))),
@@ -94,14 +114,28 @@ class VideoAgent:
     def log_msg(self, message):
         self.log(message)
 
+    def set_status_context_provider(self, provider):
+        if hasattr(self, "video_status_logger"):
+            self.video_status_logger.set_sensor_data_provider(provider)
+
     def _handle_face_analysis_result(self, event_data):
         """摄像头动作识别结果直接进入 LangGraph，保留原来的后端保存/轮询链路。"""
         category = event_data.get("category", "")
         should_publish, same_state_retrigger = self._should_publish_state_category(category, event_data)
+        try:
+            self.video_status_logger.append(
+                event_data,
+                published_to_langgraph=should_publish,
+                same_state_retrigger=same_state_retrigger,
+            )
+        except Exception as exc:
+            self.log(f"视频识别状态日志写入失败: {exc}")
         if not should_publish:
             return False
 
         critical_state = is_critical_category(category)
+        if critical_state:
+            self.periodic_video_uploader.trigger(category, event_data)
         event = build_camera_action_event(
             category,
             event_data,
@@ -301,6 +335,7 @@ class VideoAgent:
 
     def process_frame(self, frame):
         # 添加帧到视频录制器（使用原始帧，不包含检测框）
+        self.periodic_video_uploader.add_frame(frame)
         self.face_system.video_recorder.add_frame(frame)
 
         self._preview_frame_seq += 1
@@ -325,7 +360,11 @@ class VideoAgent:
         """清理资源"""
         with self._detect_lock:
             self._closed = True
+        if hasattr(self, 'video_status_logger'):
+            self.video_status_logger.close()
         # 清理视频录制器
+        if hasattr(self, 'periodic_video_uploader'):
+            self.periodic_video_uploader.close()
         if hasattr(self.face_system, 'video_recorder'):
             self.face_system.video_recorder.discard()
             self.face_system.video_recorder.cleanup()

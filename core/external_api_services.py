@@ -96,7 +96,10 @@ class ExternalApiServices:
         )
         return RadarSensorUploadWorker(
             endpoint=endpoint,
-            mapper=RadarSensorPayloadMapper(deviceid=upload_cfg.deviceid),
+            mapper=RadarSensorPayloadMapper(
+                device_id=upload_cfg.device_id,
+                baby_id=upload_cfg.baby_id,
+            ),
             interval_sec=upload_cfg.interval_sec,
             error_log_interval_sec=upload_cfg.error_log_interval_sec,
             stop_join_timeout_sec=upload_cfg.stop_join_timeout_sec,
@@ -134,6 +137,16 @@ class ExternalApiServices:
 
         if self.radar_upload_worker:
             self.radar_upload_worker.submit(radar_data)
+
+    def get_latest_radar_data(self) -> Dict[str, Any] | None:
+        try:
+            data = self.radar_data_client.get_last_data()
+        except Exception as exc:
+            self.log_callback(f"读取毫米波最新数据失败: {exc}")
+            return None
+        if isinstance(data, dict):
+            return dict(data)
+        return None
 
     def start_monitors(self, announce: bool = False) -> None:
         if not self.vision_api_client.is_running():

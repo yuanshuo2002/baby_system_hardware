@@ -82,4 +82,38 @@ POST http://223.247.96.246:30006/api/r60abd1/add
 - `adapters/radar_api/uploader.py`：毫米波 payload mapper 和后台上传 worker。
 - `core/external_api_services.py`：系统启动/停止时装配和回收。
 
+## 当前示例：视频文件上传
+
+当前已接入本地录制视频到远程视频上传接口：
+
+```text
+POST http://223.247.96.246:8123/api/v1/video/upload?device_id=R60ABD2
+Content-Type: multipart/form-data
+field: file
+```
+
+配置位置：
+
+```json
+"vision_api": {
+  "video_upload_enabled": true,
+  "video_upload_url": "http://223.247.96.246:8123/api/v1/video/upload",
+  "video_upload_device_id": "R60ABD2",
+  "video_upload_timeout_sec": 30.0,
+  "periodic_video_upload_enabled": true,
+  "periodic_video_upload_interval_sec": 4.0,
+  "periodic_video_upload_fps": 3,
+  "periodic_video_upload_frame_max_width": 360,
+  "periodic_video_upload_dir": "cache/video_uploads"
+}
+```
+
+代码位置：
+
+- `adapters/video_api/remote_video_client.py`：只负责 video/upload 的 query 参数校验、multipart file 字段、异步 POST、超时和错误处理。
+- `services/vision/face_recognition.py`：只把 `VideoRecorder.save_video()` 生成的本地文件路径交给封装 client，不直接写 multipart/HTTP 细节。
+- `services/vision/periodic_video_uploader.py`：在摄像头预览帧流中按 4 秒切片保存短视频，并复用同一个封装 client 上传；它不依赖视觉识别结果，也不进入 LangGraph。
+- `tests/test_remote_video_upload_client.py`：验证 query `device_id` 和 body `file` 字段，避免出现 `body.file missing` 的 422。
+- `tests/test_periodic_video_uploader.py`：验证定时切片上传不会保留本地临时文件，禁用时不会上传。
+
 后续新增 API 时，优先照这个结构补一个独立 adapter，不要改大函数，不要把接口调用塞进已有业务线程。

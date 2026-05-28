@@ -30,7 +30,7 @@ class FakeSession:
 
 class RadarSensorPayloadMapperTest(unittest.TestCase):
     def test_maps_serial_snapshot_to_backend_contract(self):
-        mapper = RadarSensorPayloadMapper(deviceid="R60ABD2")
+        mapper = RadarSensorPayloadMapper(device_id=22, baby_id=92, device_sn="BB20240003")
 
         payload = mapper.to_payload(
             {
@@ -46,17 +46,17 @@ class RadarSensorPayloadMapperTest(unittest.TestCase):
             }
         )
 
-        self.assertEqual(payload["presence"], 1)
-        self.assertEqual(payload["movement"], 2)
-        self.assertEqual(payload["motion_param"], 85)
-        self.assertEqual(payload["orientation_x"], 120)
-        self.assertEqual(payload["orientation_y"], -45)
-        self.assertEqual(payload["orientation_z"], 90)
-        self.assertEqual(payload["breath_info"], 1)
+        self.assertEqual(payload["device_sn"], "BB20240003")
+        self.assertEqual(payload["baby_id"], 92)
+        self.assertEqual(payload["collected_at"], "2025-10-09 08:53:20")
+        self.assertEqual(payload["timestamp"], "2025-10-09 08:53:20")
         self.assertEqual(payload["breath_rate"], 18)
         self.assertEqual(payload["heart_rate"], 72)
-        self.assertEqual(payload["heartbeat"], "1")
-        self.assertEqual(payload["deviceid"], "R60ABD2")
+        self.assertEqual(payload["body_movement"], 85)
+        self.assertEqual(payload["distance_cm"], 150)
+        self.assertIsNone(payload["pose_status"])
+        self.assertIsNone(payload["sound_db"])
+        self.assertIsNone(payload["face_detected"])
 
 
 class RadarSensorUploadWorkerTest(unittest.TestCase):
@@ -64,12 +64,12 @@ class RadarSensorUploadWorkerTest(unittest.TestCase):
         session = FakeSession()
         endpoint = ExternalApiClientFactory(session=session).json_endpoint(
             name="radar upload",
-            url="http://example.test/api/r60abd1/add",
+            url="http://example.test/api/v1/sensor/upload",
             timeout_sec=3,
         )
         worker = RadarSensorUploadWorker(
             endpoint=endpoint,
-            mapper=RadarSensorPayloadMapper(deviceid="R60ABD2"),
+            mapper=RadarSensorPayloadMapper(device_id=22, baby_id=92, device_sn="BB20240003"),
             interval_sec=1,
         )
 
@@ -90,7 +90,10 @@ class RadarSensorUploadWorkerTest(unittest.TestCase):
         self.assertTrue(worker._upload_latest())
         self.assertFalse(worker._upload_latest())
         self.assertEqual(len(session.calls), 1)
-        self.assertEqual(session.calls[0]["json"]["deviceid"], "R60ABD2")
+        self.assertEqual(session.calls[0]["url"], "http://example.test/api/v1/sensor/upload")
+        self.assertEqual(session.calls[0]["json"]["device_sn"], "BB20240003")
+        self.assertEqual(session.calls[0]["json"]["baby_id"], 92)
+        self.assertEqual(session.calls[0]["json"]["timestamp"], "2025-08-28 10:43:30")
         self.assertEqual(session.calls[0]["json"]["heart_rate"], 72)
 
 

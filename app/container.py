@@ -122,6 +122,7 @@ def build_container(
         radar_update_callback=ui_app.update_radar_data,
         danger_callback=danger_callback,
     )
+    video_agent.set_status_context_provider(api_services.get_latest_radar_data)
 
     return BabyAgentContainer(
         ui_app=ui_app,

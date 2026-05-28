@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Upload local mmWave radar snapshots to the backend add-data API."""
+"""Upload local mmWave radar snapshots to the backend sensor API."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from adapters.external_api import JsonEndpoint
+from config.device_identity import get_device_sn
 
 
-DEFAULT_RADAR_UPLOAD_URL = "http://223.247.96.246:30006/api/r60abd1/add"
+DEFAULT_RADAR_UPLOAD_URL = "http://223.247.96.246:8123/api/v1/sensor/upload"
+DEFAULT_SENSOR_DEVICE_ID = 22
+DEFAULT_SENSOR_BABY_ID = 92
 LogCallback = Callable[[str], None]
 
 
@@ -21,7 +24,8 @@ LogCallback = Callable[[str], None]
 class RadarSensorUploadConfig:
     enabled: bool = False
     api_url: str = DEFAULT_RADAR_UPLOAD_URL
-    deviceid: str = "R60ABD2"
+    device_id: int = DEFAULT_SENSOR_DEVICE_ID
+    baby_id: int = DEFAULT_SENSOR_BABY_ID
     interval_sec: float = 5.0
     timeout_sec: float = 5.0
     error_log_interval_sec: float = 30.0
@@ -32,7 +36,14 @@ class RadarSensorUploadConfig:
         return cls(
             enabled=bool(radar_cfg.get("upload_enabled", False)),
             api_url=str(radar_cfg.get("upload_url") or DEFAULT_RADAR_UPLOAD_URL),
-            deviceid=str(radar_cfg.get("upload_deviceid") or "R60ABD2"),
+            device_id=_to_int(
+                radar_cfg.get("upload_device_id", radar_cfg.get("device_id", radar_cfg.get("upload_deviceid"))),
+                DEFAULT_SENSOR_DEVICE_ID,
+            ),
+            baby_id=_to_int(
+                radar_cfg.get("upload_baby_id", radar_cfg.get("baby_id")),
+                DEFAULT_SENSOR_BABY_ID,
+            ),
             interval_sec=max(0.5, float(radar_cfg.get("upload_interval_sec", 5.0))),
             timeout_sec=max(0.5, float(radar_cfg.get("upload_timeout_sec", 5.0))),
             error_log_interval_sec=max(0.0, float(radar_cfg.get("upload_error_log_interval_sec", 30.0))),
@@ -41,31 +52,41 @@ class RadarSensorUploadConfig:
 
 
 class RadarSensorPayloadMapper:
-    """Maps internal radar snapshots to the backend r60abd1/add contract."""
+    """Maps internal radar snapshots to the backend sensor/upload contract."""
 
-    def __init__(self, deviceid: str):
-        self.deviceid = deviceid
+    def __init__(
+        self,
+        device_id: int | str | None = None,
+        baby_id: int | str | None = None,
+        device_sn: str | None = None,
+        *,
+        deviceid: int | str | None = None,
+    ):
+        self.baby_id = self._to_int(baby_id, DEFAULT_SENSOR_BABY_ID)
+        self.device_sn = self._to_optional_str(device_sn) or get_device_sn()
 
     def to_payload(self, data: Mapping[str, Any]) -> dict[str, Any]:
-        position = data.get("position")
-        if not isinstance(position, Mapping):
-            position = {}
-
-        heart_rate = self._to_int(data.get("heart_rate"))
+        collected_at = self._format_collected_at(data.get("timestamp"))
         return {
-            "timestamp": self._format_timestamp(data.get("timestamp")),
-            "presence": self._to_int(data.get("presence")),
-            "movement": self._to_int(data.get("motion_status", data.get("movement"))),
-            "distance": self._to_int(data.get("distance")),
-            "motion_param": self._to_int(data.get("movement")),
-            "orientation_x": self._to_int(data.get("orientation_x", position.get("x"))),
-            "orientation_y": self._to_int(data.get("orientation_y", position.get("y"))),
-            "orientation_z": self._to_int(data.get("orientation_z", position.get("z"))),
-            "breath_info": self._to_int(data.get("breath_status", data.get("breath_info"))),
-            "breath_rate": self._to_int(data.get("breath_rate")),
-            "heart_rate": heart_rate,
-            "heartbeat": str(data.get("heartbeat", "1" if heart_rate > 0 else "0")),
-            "deviceid": self.deviceid,
+            "device_sn": self.device_sn,
+            "baby_id": self.baby_id,
+            "collected_at": collected_at,
+            "timestamp": collected_at,
+            "breath_rate": self._to_optional_int(data.get("breath_rate")),
+            "heart_rate": self._to_optional_int(data.get("heart_rate")),
+            "body_movement": self._to_optional_int(data.get("movement")),
+            "distance_cm": self._to_int(data.get("distance"), 0),
+            "sound_db": self._to_optional_float(data.get("sound_db")),
+            "sound_type": self._to_optional_str(data.get("sound_type")),
+            "pose_status": self._pose_status(data),
+            "face_detected": self._to_optional_bool(data.get("face_detected")),
+            "expression": self._to_optional_str(data.get("expression")),
+            "body_offset_cm": self._to_optional_float(data.get("body_offset_cm")),
+            "roll_angle": self._to_optional_float(data.get("roll_angle")),
+            "height_cm": self._to_optional_float(data.get("height_cm")),
+            "room_temp": self._to_optional_float(data.get("room_temp")),
+            "humidity": self._to_optional_float(data.get("humidity")),
+            "noise_db": self._to_optional_float(data.get("noise_db")),
         }
 
     @staticmethod
@@ -78,12 +99,74 @@ class RadarSensorPayloadMapper:
             return default
 
     @staticmethod
-    def _format_timestamp(value: Any) -> str:
+    def _to_optional_int(value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _to_optional_float(value: Any) -> float | None:
+        if value is None or value == "":
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _to_optional_bool(value: Any) -> bool | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"1", "true", "yes", "on"}:
+                return True
+            if normalized in {"0", "false", "no", "off"}:
+                return False
+        return None
+
+    @staticmethod
+    def _to_optional_str(value: Any) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    @classmethod
+    def _pose_status(cls, data: Mapping[str, Any]) -> str | None:
+        direct = cls._to_optional_str(data.get("pose_status"))
+        return direct
+
+    @classmethod
+    def _format_collected_at(cls, value: Any) -> str:
         if isinstance(value, (int, float)) and value > 0:
-            return dt.datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            return cls._to_mysql_datetime(
+                dt.datetime.fromtimestamp(float(value), tz=dt.timezone.utc)
+            )
         if isinstance(value, str) and value.strip():
-            return value.strip()
-        return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            text = value.strip()
+            try:
+                parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                return cls._to_mysql_datetime(parsed.astimezone(dt.timezone.utc))
+        return cls._to_mysql_datetime(dt.datetime.now(dt.timezone.utc))
+
+    @staticmethod
+    def _to_mysql_datetime(value: dt.datetime) -> str:
+        if value.tzinfo is not None:
+            value = value.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        return value.strftime("%Y-%m-%d %H:%M:%S")
 
 
 class RadarSensorUploadWorker:
@@ -191,7 +274,8 @@ class RadarSensorUploadWorker:
         self._last_success_log_time = now
         self.log(
             "毫米波雷达数据已上传: "
-            f"deviceid={payload.get('deviceid')} "
+            f"device_sn={payload.get('device_sn')} "
+            f"baby_id={payload.get('baby_id')} "
             f"heart_rate={payload.get('heart_rate')} "
             f"breath_rate={payload.get('breath_rate')} "
             f"elapsed={elapsed_ms}ms"
@@ -209,3 +293,12 @@ class RadarSensorUploadWorker:
             self.log_callback(f"[RadarUpload] {message}")
         else:
             print(f"[RadarUpload] {message}")
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        if value is None or value == "":
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default

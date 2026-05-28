@@ -1,5 +1,15 @@
 # 2026-05-13 解耦基础层变更记录
 
+## 2026-05-21 视频文件 video/upload 接入
+
+- 2026-05-21 补充：按 APIfox 最新地址把 video/upload 端口从 8000 调整为 8123，代码默认值、运行配置和文档示例保持一致。
+- 2026-05-21 补充：新增 `services/vision/periodic_video_uploader.py`，摄像头预览帧流每 4 秒独立切片上传一次视频；不依赖动作识别结果，也不进入 LangGraph。
+- 新增 `adapters/video_api/remote_video_client.py`，把 `/api/v1/video/upload` 的 `device_id` query、multipart `file` 字段、异步 HTTP、超时和错误处理封在独立适配器里。
+- `RemoteVideoUploadRequest` 使用 Pydantic 校验 `device_id` 和本地视频文件路径，发送前确保不会缺少 body.file。
+- `FaceRecognitionSystem` 只把 `VideoRecorder.save_video()` 生成的本地文件路径交给封装 client，不直接关心 multipart 细节。
+- `config.json` 增加 `vision_api.video_upload_*` 配置，旧 `upload_url` 仅作为新接口关闭时的后备。
+- 新增 `tests/test_remote_video_upload_client.py`，覆盖 query 参数、文件字段和返回 URL 提取。
+
 ## 2026-05-19 初步性能瘦身
 
 本次按 `RULES.md` 的边界做减法：不改 LangGraph 状态机，不动 Redis 事件总线，只把当前不用、还会占麦克风和 CPU 的旧运行项下线。
@@ -1118,3 +1128,26 @@ Redis 订阅关系保持不变：
 - 雷达上传字段已按 APIfox 文档映射：`presence`、`movement`、`distance`、`motion_param`、三轴方向、呼吸、心率、`deviceid`。
 - 增加 `docs/API_INTEGRATION_GUIDE_20260520.md`，后续接入 API 按“配置 -> mapper -> endpoint/factory -> service 装配 -> 测试”的方式写。
 
+## 2026-05-27 毫米波上传时间格式修正
+
+这次只修雷达上传 API 的字段格式，不改采集、GUI、LangGraph、State 和线程结构。
+
+- 修改 `adapters/radar_api/uploader.py`：`timestamp` 和 `collected_at` 统一输出为 `YYYY-MM-DD HH:MM:SS`，避免后端 MySQL 把 `2026-05-27T11:23:14.672Z` 判成非法时间。
+- 保持 `device_sn=BB20240003` 的 SN 对接方式，不恢复 `device_id`。
+- 保持后台 worker、API 工厂和 mapper 的分层不变，串口采集仍只提交最新雷达数据。
+- 更新 `tests/test_radar_sensor_uploader.py` 的时间断言。
+- 验证：`uv run python -m unittest tests.test_radar_sensor_uploader tests.test_radar_api_client` 通过，7 个用例 OK。
+- 真实接口验证：`/api/v1/sensor/upload` 返回 `200`，入库返回 id `3126`。
+- 额外发现：sensor 接口在 `pose_status` 非空如 `playing` 时会返回纯文本 500；雷达串口上传正常不会带这个字段，当前 mapper 默认发送 `null` 可正常入库。
+
+## 2026-05-27 视频上传策略改为事件触发
+
+这次只改 video/upload 的上传策略，不改 LangGraph、State、UI 布局和后端 API Client。
+
+- 原来 `PeriodicVideoUploader` 会在监控开启后持续按 4 秒切片上传，容易把数据库塞满。
+- 现在上传器改为事件触发：平时只接收帧但不录制、不上传；只有 `VideoAgent` 确认识别状态为 `哭闹` 或 `危险动作` 后，才开始录制一段 4 秒视频并调用 `/api/v1/video/upload`。
+- `config.json` 新增 `event_video_upload_*` 配置，并把旧的 `periodic_video_upload_enabled` 关闭，避免误认为还是周期上传。
+- `FaceRecognitionSystem` 里的旧视频保存入口收紧为 legacy fallback：远程 `video/upload` 客户端启用时，不再由识别模块自己上传视频，避免和事件上传器重复上传。
+- 仍然保持分层：`VideoAgent` 只负责状态触发，`services/vision/periodic_video_uploader.py` 只负责录像切片和上传调度，`adapters/video_api/remote_video_client.py` 仍只负责 HTTP multipart。
+- 验证：`uv run python -m py_compile services/vision/periodic_video_uploader.py agents/video_agent.py services/vision/face_recognition.py` 通过。
+- 验证：`uv run python -m unittest tests.test_periodic_video_uploader tests.test_remote_video_upload_client` 通过，7 个用例 OK。

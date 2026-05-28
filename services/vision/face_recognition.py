@@ -14,9 +14,11 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .text_overlay import resolve_cjk_font_path
 
+from adapters.video_api import RemoteVideoApiClient, RemoteVideoClientConfig
 from contracts import VisionDetectionEvent
-from core.vision_state_classifier import CATEGORY_KEYWORDS, classify_baby_state
+from core.vision_state_classifier import classify_baby_state
 from services.vision.camera_capture import VideoRecorder
+from .vision_state_adapter import is_critical_category
 from .recognition_gate import RecognitionGateConfig, RecognitionRequestGate
 
 class FaceRecognitionSystem:
@@ -45,6 +47,12 @@ class FaceRecognitionSystem:
         self.api_url = os.getenv("BABY_VISION_ACTION_API_URL", vision_config.get("action_api_url", "http://223.247.96.246:30006/api/vlm/request_vl_url_multi"))
         self.storage_url = os.getenv("BABY_VISION_STORAGE_URL", vision_config.get("storage_url", "http://223.247.96.246:30006/api/faceunderstand/add"))
         self.upload_url = os.getenv("BABY_VISION_UPLOAD_URL", vision_config.get("upload_url", "http://223.247.96.246:30001/vlm_api/upload"))
+        remote_video_config = RemoteVideoClientConfig.from_mapping(vision_config)
+        self.remote_video_client = (
+            RemoteVideoApiClient(remote_video_config, log_callback=self.log)
+            if remote_video_config.enabled
+            else None
+        )
         self.confidence_threshold = max(0.3, min(0.95, float(vision_config.get("face_confidence_threshold", 0.6))))
 
         self.net = self._load_face_detector()
@@ -257,6 +265,15 @@ class FaceRecognitionSystem:
         """
         上传视频文件到指定的接口，并返回服务器返回的视频URL
         """
+        if self.remote_video_client:
+            result = self.remote_video_client.upload_file_path_sync(file_path)
+            if result.ok:
+                return result.video_url
+            return None
+        return self._upload_video_file_legacy(file_path)
+
+    def _upload_video_file_legacy(self, file_path):
+        """旧文件服务上传入口。新 video/upload 未启用时才使用。"""
         if not os.path.exists(file_path):
             self.log(f"上传失败：文件不存在 {file_path}")
             return None
@@ -340,14 +357,13 @@ class FaceRecognitionSystem:
                 pass
     
     def _should_save_video(self, imgcontent: str) -> bool:
-        """检查内容是否匹配任意状态关键词，只有匹配时才保存视频"""
+        """Legacy video storage fallback, restricted to critical states only."""
         if not imgcontent:
             return False
-        for keywords in CATEGORY_KEYWORDS.values():
-            for keyword in keywords:
-                if keyword in imgcontent:
-                    return True
-        return False
+        category = classify_baby_state(imgcontent)
+        if not category or not is_critical_category(category):
+            return False
+        return self.remote_video_client is None
 
     def _post_frame_for_analysis(self, img_bytes):
         """调用动作识别接口。兼容常见 multipart 字段名，避免后端字段调整后直接失效。"""

@@ -39,6 +39,12 @@ PLAYER_BTN_CENTER_HOVER = "#A03F5A"
 PLAYER_BTN_TEXT = "#FFFFFF"
 PLAYER_ROW_LABEL_TEXT = "#3D4F5C"
 ERROR_COLOR = "#F44336"
+DEFAULT_VIDEO_PREVIEW_MAX_WIDTH = 640
+DEFAULT_VIDEO_PREVIEW_MAX_HEIGHT = 480
+MIN_VIDEO_PREVIEW_WIDTH = 320
+MIN_VIDEO_PREVIEW_HEIGHT = 240
+MAX_VIDEO_PREVIEW_WIDTH = 960
+MAX_VIDEO_PREVIEW_HEIGHT = 720
 
 
 class SmartCribApp(ctk.CTk):
@@ -65,8 +71,10 @@ class SmartCribApp(ctk.CTk):
         self._video_stream_lock = threading.Lock()
         self._video_capture_opening = False
         self._video_camera_config = CameraOpenConfig()
-        self._video_width = 640
-        self._video_height = 480
+        self._video_capture_width = 640
+        self._video_capture_height = 480
+        self._video_display_max_width = DEFAULT_VIDEO_PREVIEW_MAX_WIDTH
+        self._video_display_max_height = DEFAULT_VIDEO_PREVIEW_MAX_HEIGHT
         self._video_target_fps = 10
         self._video_last_perf_log = 0.0
         self._video_slow_frames = 0
@@ -100,11 +108,44 @@ class SmartCribApp(ctk.CTk):
         cfg = vision_config or {}
         try:
             self._video_camera_config = CameraOpenConfig.from_vision_config(cfg)
-            self._video_width = self._video_camera_config.width
-            self._video_height = self._video_camera_config.height
+            self._video_capture_width = self._video_camera_config.width
+            self._video_capture_height = self._video_camera_config.height
             self._video_target_fps = self._video_camera_config.fps
+            self._video_display_max_width = self._bounded_int(
+                cfg.get("preview_display_max_width", DEFAULT_VIDEO_PREVIEW_MAX_WIDTH),
+                MIN_VIDEO_PREVIEW_WIDTH,
+                MAX_VIDEO_PREVIEW_WIDTH,
+                DEFAULT_VIDEO_PREVIEW_MAX_WIDTH,
+            )
+            self._video_display_max_height = self._bounded_int(
+                cfg.get("preview_display_max_height", DEFAULT_VIDEO_PREVIEW_MAX_HEIGHT),
+                MIN_VIDEO_PREVIEW_HEIGHT,
+                MAX_VIDEO_PREVIEW_HEIGHT,
+                DEFAULT_VIDEO_PREVIEW_MAX_HEIGHT,
+            )
+            self._apply_video_label_size()
         except Exception as e:
             self.log_msg(f"[摄像头] 读取视频配置失败，使用默认参数: {e}")
+
+    @staticmethod
+    def _bounded_int(value, minimum: int, maximum: int, default: int) -> int:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(minimum, min(maximum, parsed))
+
+    def _apply_video_label_size(self):
+        label = getattr(self, "video_label", None)
+        if label is None:
+            return
+        try:
+            label.configure(
+                width=self._video_display_max_width,
+                height=self._video_display_max_height,
+            )
+        except Exception:
+            pass
 
     def _create_runtime_log_file(self):
         try:
@@ -251,10 +292,10 @@ class SmartCribApp(ctk.CTk):
             text="需要摄像头权限点击右上角 '开始监控'",
             font=(GUI_FONT_FAMILY, 14),
             text_color=SECONDARY_TEXT,
-            width=640,
-            height=480,
+            width=self._video_display_max_width,
+            height=self._video_display_max_height,
         )
-        self.video_label.pack(fill="both", expand=True, padx=10, pady=10)
+        self.video_label.pack(anchor="center", padx=10, pady=10)
 
         self.radar_frame = ctk.CTkFrame(
             self.left_panel,
@@ -1106,8 +1147,8 @@ class SmartCribApp(ctk.CTk):
                     log=self.log_msg,
                 ).start()
                 result = stream.result
-                self._video_width = result.width or self._video_width
-                self._video_height = result.height or self._video_height
+                self._video_capture_width = result.width or self._video_capture_width
+                self._video_capture_height = result.height or self._video_capture_height
                 with self._video_stream_lock:
                     old_stream = self.video_stream
                     self.video_stream = stream
@@ -1123,7 +1164,8 @@ class SmartCribApp(ctk.CTk):
                 self.log_msg(
                     "✅ 异步摄像头已打开："
                     f"{result.source_label} "
-                    f"{self._video_width}x{self._video_height}@{self._video_target_fps}fps"
+                    f"{self._video_capture_width}x{self._video_capture_height}@{self._video_target_fps}fps，"
+                    f"界面预览≤{self._video_display_max_width}x{self._video_display_max_height}"
                 )
                 if self.is_monitoring and (not self._video_thread or not self._video_thread.is_alive()):
                     self._video_thread = threading.Thread(target=self.video_loop, daemon=True, name="CameraPreviewThread")
@@ -1219,18 +1261,7 @@ class SmartCribApp(ctk.CTk):
                 frame_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
                 img = Image.fromarray(frame_rgb)
 
-                target_width = self._video_width
-                target_height = self._video_height
-
-                img_ratio = img.width / img.height
-                target_ratio = target_width / target_height
-
-                if img_ratio > target_ratio:
-                    new_width = target_width
-                    new_height = int(new_width / img_ratio)
-                else:
-                    new_height = target_height
-                    new_width = int(new_height * img_ratio)
+                new_width, new_height = self._video_preview_target_size(img.width, img.height)
 
                 if img.size != (new_width, new_height):
                     img = img.resize((new_width, new_height), Image.Resampling.BILINEAR)
@@ -1287,6 +1318,32 @@ class SmartCribApp(ctk.CTk):
 
         if not self._video_stopping:
             self._release_video_capture_async()
+
+    def _video_preview_target_size(self, image_width: int, image_height: int) -> tuple[int, int]:
+        max_width = self._video_display_max_width
+        max_height = self._video_display_max_height
+        try:
+            frame_width = int(self.video_frame.winfo_width()) - 20
+            frame_height = int(self.video_frame.winfo_height()) - 20
+            if frame_width >= MIN_VIDEO_PREVIEW_WIDTH:
+                max_width = min(max_width, frame_width)
+            if frame_height >= MIN_VIDEO_PREVIEW_HEIGHT:
+                max_height = min(max_height, frame_height)
+        except Exception:
+            pass
+
+        max_width = max(1, int(max_width))
+        max_height = max(1, int(max_height))
+        img_ratio = max(1, image_width) / max(1, image_height)
+        target_ratio = max_width / max_height
+
+        if img_ratio > target_ratio:
+            new_width = max_width
+            new_height = int(new_width / img_ratio)
+        else:
+            new_height = max_height
+            new_width = int(new_height * img_ratio)
+        return max(1, new_width), max(1, new_height)
 
     def on_window_configure(self, event):
         if getattr(event, "widget", None) is not self:
