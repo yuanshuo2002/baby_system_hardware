@@ -15,7 +15,12 @@ LogCallback = Callable[[str], None]
 
 
 class VideoUploadClient(Protocol):
-    def upload_file_path_sync(self, file_path: str | os.PathLike[str]) -> Any:
+    def upload_file_path_sync(
+        self,
+        file_path: str | os.PathLike[str],
+        *,
+        video_content_text: str = "",
+    ) -> Any:
         ...
 
 
@@ -120,6 +125,7 @@ class PeriodicVideoUploader:
         self._recording = False
         self._uploading = False
         self._recording_category = ""
+        self._recording_content_text = ""
         self._capture_interval = 1.0 / max(1, self.config.fps)
 
         if self.config.enabled and self.client:
@@ -152,6 +158,7 @@ class PeriodicVideoUploader:
 
             self._recording = True
             self._recording_category = category
+            self._recording_content_text = _content_text_from_event(category, event_data)
             self._recording_started_at = now
             self._last_frame_at = 0.0
             self._last_trigger_at = now
@@ -167,6 +174,7 @@ class PeriodicVideoUploader:
         now = time.monotonic()
         frames_to_upload: list[Any] | None = None
         category = ""
+        video_content_text = ""
 
         with self._lock:
             if self._closed or not self._recording:
@@ -179,19 +187,22 @@ class PeriodicVideoUploader:
             if now - self._recording_started_at >= self.config.interval_sec and self._frames:
                 frames_to_upload = list(self._frames)
                 category = self._recording_category
+                video_content_text = self._recording_content_text
                 self._frames.clear()
                 self._recording = False
                 self._recording_started_at = 0.0
                 self._last_frame_at = 0.0
                 self._recording_category = ""
+                self._recording_content_text = ""
 
         if frames_to_upload:
-            self._start_upload(frames_to_upload, category)
+            self._start_upload(frames_to_upload, category, video_content_text)
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._recording = False
+            self._recording_content_text = ""
             self._frames.clear()
             thread = self._upload_thread
         if thread and thread.is_alive():
@@ -203,7 +214,7 @@ class PeriodicVideoUploader:
         if thread and thread.is_alive():
             thread.join(timeout=timeout)
 
-    def _start_upload(self, frames: list[Any], category: str) -> None:
+    def _start_upload(self, frames: list[Any], category: str, video_content_text: str) -> None:
         with self._lock:
             if self._uploading:
                 self.log("上一次事件视频仍在上传，本段已丢弃以避免堆积")
@@ -212,7 +223,7 @@ class PeriodicVideoUploader:
 
         thread = threading.Thread(
             target=self._upload_segment,
-            args=(frames, category),
+            args=(frames, category, video_content_text),
             daemon=True,
             name="EventVideoUploadThread",
         )
@@ -220,7 +231,7 @@ class PeriodicVideoUploader:
             self._upload_thread = thread
         thread.start()
 
-    def _upload_segment(self, frames: list[Any], category: str) -> None:
+    def _upload_segment(self, frames: list[Any], category: str, video_content_text: str) -> None:
         video_path: Path | None = None
         try:
             video_path = self._write_video(frames, category)
@@ -228,11 +239,15 @@ class PeriodicVideoUploader:
                 self.log("事件视频保存失败，跳过本次上传")
                 return
 
-            result = self.client.upload_file_path_sync(video_path)
+            result = self.client.upload_file_path_sync(
+                video_path,
+                video_content_text=video_content_text,
+            )
             if getattr(result, "ok", False):
                 self.log(
                     "事件视频上传成功: "
                     f"category={category or '-'} "
+                    f"text={_log_preview(video_content_text) or '-'} "
                     f"status={getattr(result, 'status_code', '-')}"
                     f" url={getattr(result, 'video_url', '') or '-'}"
                 )
@@ -241,6 +256,7 @@ class PeriodicVideoUploader:
                 self.log(
                     "事件视频上传失败: "
                     f"category={category or '-'} "
+                    f"text={_log_preview(video_content_text) or '-'} "
                     f"status={getattr(result, 'status_code', '-')}"
                     f" error={error or '-'}"
                 )
@@ -341,3 +357,28 @@ def _safe_filename_part(value: str) -> str:
         else:
             safe.append("_")
     return "".join(safe).strip("_")
+
+
+def _content_text_from_event(category: str, event_data: Mapping[str, Any] | None) -> str:
+    event_data = event_data or {}
+    for key in ("description", "video_content_text", "content_text", "response_text"):
+        text = _normalize_text(event_data.get(key))
+        if text:
+            return text
+    return _normalize_text(category)
+
+
+def _normalize_text(value: Any, max_length: int = 500) -> str:
+    if value is None:
+        return ""
+    text = " ".join(str(value).split())
+    if len(text) > max_length:
+        return text[:max_length].rstrip()
+    return text
+
+
+def _log_preview(value: str, max_length: int = 40) -> str:
+    text = _normalize_text(value, max_length=max_length)
+    if len(str(value)) > max_length:
+        return text + "..."
+    return text

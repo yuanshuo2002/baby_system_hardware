@@ -1151,3 +1151,24 @@ Redis 订阅关系保持不变：
 - 仍然保持分层：`VideoAgent` 只负责状态触发，`services/vision/periodic_video_uploader.py` 只负责录像切片和上传调度，`adapters/video_api/remote_video_client.py` 仍只负责 HTTP multipart。
 - 验证：`uv run python -m py_compile services/vision/periodic_video_uploader.py agents/video_agent.py services/vision/face_recognition.py` 通过。
 - 验证：`uv run python -m unittest tests.test_periodic_video_uploader tests.test_remote_video_upload_client` 通过，7 个用例 OK。
+
+## 2026-05-28 事件视频上传补充识别文字
+
+这次只补 video/upload 的请求字段，不改识别策略、不改 LangGraph、不让 API Client 反向依赖业务状态。
+
+- 选择策略：只上传触发事件那一刻的识别文字，不上传 4 秒内完整逐帧文字。这样更稳定、流畅，也避免数据库重复保存大段相似描述。
+- `VideoAgent` 在确认 `哭闹` 或 `危险动作` 后，仍只负责触发事件录像，同时把当前识别事件里的 `description` 传给上传器。
+- `services/vision/periodic_video_uploader.py` 保存这次事件的 `video_content_text`，4 秒录像写盘后随文件一起交给远程视频客户端。
+- `adapters/video_api/remote_video_client.py` 在 multipart 表单里新增 `video_content_text` 字段，和 `file` 一起发到 `/api/v1/video/upload`。
+- DTO 会清理换行和多余空白，并限制最多 500 字，防止接口体过大。
+- 验证：更新 `tests.test_periodic_video_uploader` 和 `tests.test_remote_video_upload_client`，覆盖事件文字透传到客户端和 multipart 表单。
+
+## 2026-05-28 视频动作识别 404 业务错误保护
+
+这次只补动作识别响应保护，不改 video/upload、不改状态机、不改 UI 布局。
+
+- 排查结果：`/api/vlm/request_vl_url_multi` 外层 HTTP 返回 200，但 body.message 是 `发送失败，状态码: 404,错误信息:{"detail":"Not Found"}`。
+- 这说明 404 来自动作识别服务的下游接口或后端路由，不是 `/api/v1/video/upload`，也不是 `video_content_text` 的 multipart 字段。
+- `services/vision/face_recognition.py` 增加业务失败识别：当 HTTP 200 里包着 `发送失败/状态码/错误信息` 时，不再当作正常识别文字。
+- GUI 左上角不再显示整段 404 JSON，而是显示 `动作识别服务暂不可用`；该错误也不会进入状态判断或视频上传的 `video_content_text`。
+- 增加 `tests/unit/test_face_recognition_response.py`，覆盖“业务失败 message”和正常识别文字的区分。

@@ -381,6 +381,22 @@ class FaceRecognitionSystem:
             )
         return response
 
+    @staticmethod
+    def _is_action_api_failure_message(text: str) -> bool:
+        if not text:
+            return False
+        normalized = str(text).strip()
+        return normalized.startswith("发送失败") or (
+            "状态码:" in normalized and "错误信息" in normalized
+        )
+
+    @staticmethod
+    def _action_api_failure_summary(text: str) -> str:
+        text = " ".join(str(text or "").split())
+        if not text:
+            return "空响应"
+        return text[:160]
+
     def _api_thread_task(self, frame):
         if self._api_frame_max_width and frame.shape[1] > self._api_frame_max_width:
             scale = self._api_frame_max_width / float(frame.shape[1])
@@ -408,9 +424,19 @@ class FaceRecognitionSystem:
 
             if response.status_code == 200:
                 try:
-                    self._record_api_success()
                     response_data = response.json()
                     response_text = str(response_data.get("message", ""))
+                    if self._is_action_api_failure_message(response_text):
+                        self._record_api_failure(
+                            "摄像头动作识别API业务失败: "
+                            f"{self._action_api_failure_summary(response_text)}"
+                        )
+                        response_text = ""
+                        with self.response_lock:
+                            self.api_response = "动作识别服务暂不可用"
+                        return
+
+                    self._record_api_success()
                     face_down_url = response_data.get("face_down_url", "")
                     should_save_video = self._should_save_video(response_text)
                     self.log(f"API响应: {response_text}")
