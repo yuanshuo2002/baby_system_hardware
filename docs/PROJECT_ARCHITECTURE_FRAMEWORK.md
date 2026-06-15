@@ -44,10 +44,15 @@ baby_agent_system唤醒对接视觉2.0/
 │  ├─ music_manager_ui.py          # 音乐资源管理 UI
 │  ├─ cry_monitor_mic_check.py     # 麦克风和哭声检测调试
 │  ├─ iflytek_auth_check.py        # 讯飞鉴权检查
-│  ├─ iflytek_ws_handshake_test.py # 讯飞 WS 握手检查
-│  ├─ iflytek_dialect_api_test.py  # 讯飞方言识别测试
 │  └─ diagnose_iflytek_env.py      # 讯飞环境变量诊断
-├─ tests/                          # 压测和模拟测试
+├─ tests/                          # 单元、集成、硬件、冒烟、性能和模拟测试
+│  ├─ unit/                        # 无外部依赖的逻辑测试
+│  ├─ integration/                 # Redis、API 和讯飞联调
+│  ├─ hardware/                    # GUI 与实体硬件测试
+│  ├─ smoke/                       # 导入和对象创建检查
+│  ├─ performance/                 # 压力与稳定性测试
+│  ├─ simulation/                  # 事件流模拟
+│  └─ manual/                      # 人工验收说明
 ├─ docs/                           # 项目文档和变更记录
 ├─ cache/                          # 运行期缓存，例如音频缓存
 ├─ logs/                           # UI 和运行日志
@@ -361,4 +366,3 @@ tests/
 ```
 
 这个目标结构不是要求一次性迁移，而是为后续每次改动提供方向：优先把“可复用业务能力”从脚本和 Agent 大文件里抽出来，把“外部供应商和硬件依赖”放进 adapters，把“运行装配和生命周期”从业务模块里移出去。
-

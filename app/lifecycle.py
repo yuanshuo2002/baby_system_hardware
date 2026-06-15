@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import json
@@ -30,6 +30,10 @@ class BabyAgentSystem:
         self.notification_agent = container.notification_agent
         self.orchestrator = container.orchestrator
         self.api_services = container.api_services
+        self.device_binding_state = container.device_binding_state
+        self.device_lifecycle = container.device_lifecycle
+        self.voice_profile_service = container.voice_profile_service
+        self.hdmi_audio_keepalive = container.hdmi_audio_keepalive
         self.vision_api_client = self.api_services.vision_api_client
         self.radar_data_client = self.api_services.radar_data_client
         self.radar_enabled = self.api_services.radar_enabled
@@ -49,7 +53,8 @@ class BabyAgentSystem:
     def _load_system_config(self):
         try:
             with open(self.config_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                config = json.load(f)
+            return self.voice_profile_service.apply_to_config(config)
         except Exception as e:
             self.ui_app.log_msg(f"读取系统配置失败，将使用默认接口地址: {e}")
             return {}
@@ -123,6 +128,21 @@ class BabyAgentSystem:
             self.voice_assistant.switch_identity(identity_id)
         return True
 
+    def get_identity_voice_settings(self, *, refresh: bool = True):
+        """返回远端音色目录与本地角色映射，不执行 UI 操作。"""
+        return self.voice_profile_service.snapshot(refresh=refresh).as_dict()
+
+    def save_identity_voice_settings(self, updates):
+        """保存用户角色音色映射，并热更新两套 TTS 使用者。"""
+        mappings = self.voice_profile_service.save_mappings(updates)
+        self.voice_agent.set_identity_voice_map(mappings)
+        if self.voice_assistant:
+            self.voice_assistant.set_identity_voice_map(mappings)
+        current_identity = getattr(self.ui_app, "current_identity", "nanny")
+        self.voice_agent.set_output_identity(current_identity)
+        self.ui_app.log_msg(f"[音色设置] 已保存并热更新: {updates}")
+        return self.voice_profile_service.snapshot(refresh=False).as_dict()
+
     def start_voice_assistant(self):
         assistant = None
         with self._voice_assistant_lock:
@@ -162,6 +182,9 @@ class BabyAgentSystem:
                     self.voice_agent.begin_user_task,
                     self.voice_agent.end_user_task,
                 ),
+            )
+            assistant.set_identity_voice_map(
+                self.voice_profile_service.effective_mappings()
             )
 
             ui_id = self.ui_app.current_identity
@@ -271,7 +294,16 @@ class BabyAgentSystem:
         except Exception as e:
             self.ui_app.log_msg(f"[音频仲裁] 中断主动音乐失败: {e}")
 
-    def handle_direct_music_command(self, text: str):
+    def handle_direct_music_command(self, text):
+        if isinstance(text, dict):
+            parsed_command = dict(text)
+            action = parsed_command.get("action")
+            if action == "unknown":
+                return None
+            if action == "tell_story":
+                return self._tell_reviewed_story(parsed_command.get("raw", "") or "")
+            return self.handle_direct_music_parsed(parsed_command)
+
         from services.music import parse_music_command
 
         command = (text or "").strip()
@@ -563,6 +595,8 @@ class BabyAgentSystem:
             return
         self._stopped = False
         self._setup_agent_subscriptions()
+        self.device_lifecycle.start()
+        self.hdmi_audio_keepalive.start()
         self._start_agent_threads()
         self._started = True
         self.ui_app.log_msg("Baby Agent System: 智能婴儿监护助手 - 所有Agent和Redis客户端已初始化并启动。")
@@ -598,6 +632,13 @@ class BabyAgentSystem:
                 self.redis_client.stop()
         except Exception as e:
             self.ui_app.log_msg(f"停止Redis客户端时出错: {e}")
-
+        try:
+            self.device_lifecycle.stop()
+        except Exception as e:
+            self.ui_app.log_msg(f"停止设备注册与心跳服务时出错: {e}")
+        try:
+            self.hdmi_audio_keepalive.stop()
+        except Exception as e:
+            self.ui_app.log_msg(f"停止HDMI音频保活时出错: {e}")
 
 

@@ -14,7 +14,7 @@
 - UI 边界：UI 继续通过 `get_last_data()` 读取快照，不直接请求毫米波 API。
 - 验证命令：
   - `uv run python -m py_compile adapters/radar_api/client.py core/external_api_services.py`
-  - `uv run python -m unittest tests.test_radar_api_client`
+  - `uv run python -m unittest tests.unit.test_radar_api_client`
   - `uv run python scripts/radar_startup_check.py --duration 2 --request-timeout 2`
-  - `uv run python test_imports.py`
+  - `uv run python tests/smoke/import_smoke.py`
   - `uv run python scripts/linux_env_check.py`

@@ -98,6 +98,8 @@ class JsonEndpoint:
         ok = 200 <= response.status_code < 300
         if isinstance(parsed, dict) and parsed.get("success") is False:
             ok = False
+        if isinstance(parsed, dict) and "code" in parsed and parsed.get("code") != 0:
+            ok = False
 
         return ApiCallResult(
             ok=ok,
@@ -110,6 +112,55 @@ class JsonEndpoint:
     @staticmethod
     def _elapsed_ms(start: float) -> int:
         return int((time.monotonic() - start) * 1000)
+
+
+class QueryEndpoint(JsonEndpoint):
+    """A small wrapper for APIs that receive values through query params."""
+
+    def request(self, payload: Mapping[str, Any]) -> ApiCallResult:
+        start = time.monotonic()
+        method = self.config.method.upper()
+        params = {
+            key: value
+            for key, value in dict(payload).items()
+            if value is not None
+        }
+
+        try:
+            response = self._session.request(
+                method,
+                self.config.url,
+                headers=dict(self.config.headers or {}),
+                params=params,
+                timeout=max(0.1, float(self.config.timeout_sec)),
+            )
+        except requests.RequestException as exc:
+            return ApiCallResult(
+                ok=False,
+                status_code=None,
+                error=str(exc),
+                elapsed_ms=self._elapsed_ms(start),
+            )
+
+        text = response.text or ""
+        try:
+            parsed = response.json()
+        except ValueError:
+            parsed = None
+
+        ok = 200 <= response.status_code < 300
+        if isinstance(parsed, dict) and parsed.get("success") is False:
+            ok = False
+        if isinstance(parsed, dict) and "code" in parsed and parsed.get("code") != 0:
+            ok = False
+
+        return ApiCallResult(
+            ok=ok,
+            status_code=response.status_code,
+            payload=parsed,
+            text=text,
+            elapsed_ms=self._elapsed_ms(start),
+        )
 
 
 class ExternalApiClientFactory:
@@ -138,6 +189,27 @@ class ExternalApiClientFactory:
         timeout_sec: float = 5.0,
     ) -> JsonEndpoint:
         return JsonEndpoint(
+            JsonEndpointConfig(
+                name=name,
+                url=url,
+                method=method,
+                headers=headers,
+                timeout_sec=timeout_sec,
+            ),
+            session=self._session,
+            log_callback=self._log_callback,
+        )
+
+    def query_endpoint(
+        self,
+        *,
+        name: str,
+        url: str,
+        method: str = "POST",
+        headers: Mapping[str, str] | None = None,
+        timeout_sec: float = 5.0,
+    ) -> QueryEndpoint:
+        return QueryEndpoint(
             JsonEndpointConfig(
                 name=name,
                 url=url,

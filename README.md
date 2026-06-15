@@ -225,20 +225,22 @@ python -m py_compile main.py agents/voice_agent.py agents/video_agent.py core/la
 导入测试：
 
 ```bash
-python test_imports.py
+python tests/smoke/import_smoke.py
 ```
 
 模拟测试：
 
 ```bash
-python tests/simulation_tests.py
+python tests/simulation/run_simulation.py
 ```
 
 GUI 测试：
 
 ```bash
-python test_gui.py
+python tests/hardware/gui_smoke.py
 ```
+
+完整测试分类和运行方式见 `tests/README.md`。
 
 ## 协作修改建议
 

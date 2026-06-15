@@ -54,7 +54,7 @@
   - 新增 `python-dateutil>=2.8.0`。
 - 测试方法：
   - 在干净虚拟环境执行 `pip install -r requirements.txt`。
-  - 执行 `.venv/bin/python test_imports.py` 和 `.venv/bin/python simple_test.py`。
+  - 执行 `.venv/bin/python tests/smoke/import_smoke.py` 和 `.venv/bin/python tests/smoke/agent_creation_smoke.py`。
 
 ## 仍需按机器环境确认
 

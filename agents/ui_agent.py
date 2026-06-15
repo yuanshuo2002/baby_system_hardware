@@ -67,6 +67,18 @@ class SmartCribApp(ctk.CTk):
         self._music_voice_tip_windows = []
         self._music_voice_tip_close_job = None
         self._music_voice_tip_textbox = None
+        self._voice_profile_window = None
+        self._voice_profile_status_label = None
+        self._voice_profile_mapping_label = None
+        self._voice_profile_role_combo = None
+        self._voice_profile_role_name_to_id = {}
+        self._voice_profile_identity_names = {}
+        self._voice_profile_voice_scroll = None
+        self._voice_profile_voice_var = None
+        self._voice_profile_voice_buttons = []
+        self._voice_profile_available_ids = set()
+        self._voice_profile_original_mappings = {}
+        self._voice_profile_loading = False
         self._video_thread = None
         self._video_stream_lock = threading.Lock()
         self._video_capture_opening = False
@@ -418,6 +430,20 @@ class SmartCribApp(ctk.CTk):
             btn.pack(side="left", padx=2)
             self.identity_buttons[identity_id] = btn
 
+        self.voice_profile_btn = ctk.CTkButton(
+            btn_container,
+            text="音色设置",
+            command=self.show_voice_profile_settings,
+            font=(GUI_FONT_FAMILY, 10, "bold"),
+            fg_color=SECONDARY_COLOR,
+            hover_color="#A9DCD7",
+            text_color=MAIN_TEXT,
+            corner_radius=6,
+            width=82,
+            height=28,
+        )
+        self.voice_profile_btn.pack(side="right", padx=(8, 2))
+
         music_ctl = ctk.CTkFrame(self.voice_identity_frame, fg_color="transparent")
         music_ctl.pack(fill="x", padx=10, pady=(2, 8))
 
@@ -515,6 +541,430 @@ class SmartCribApp(ctk.CTk):
             self._system.ui_music_next()
         except Exception as e:
             self.log_msg(f"[播放器] 下一首失败: {e}")
+
+    def show_voice_profile_settings(self):
+        window = self._voice_profile_window
+        if window is not None:
+            try:
+                if window.winfo_exists():
+                    window.lift()
+                    return
+            except Exception:
+                pass
+
+        window = ctk.CTkToplevel(self)
+        window.title("角色音色设置")
+        window.geometry("760x570")
+        window.minsize(680, 500)
+        window.configure(fg_color=MAIN_BACKGROUND)
+        window.transient(self)
+        window.protocol("WM_DELETE_WINDOW", self.hide_voice_profile_settings)
+        self._voice_profile_window = window
+
+        content = ctk.CTkFrame(
+            window,
+            fg_color=MODULE_BACKGROUND,
+            corner_radius=8,
+            border_width=1,
+            border_color=BORDER_COLOR,
+        )
+        content.pack(fill="both", expand=True, padx=14, pady=14)
+
+        ctk.CTkLabel(
+            content,
+            text="角色音色设置",
+            font=(GUI_FONT_FAMILY, 16, "bold"),
+            text_color=MAIN_TEXT,
+        ).pack(anchor="w", padx=18, pady=(16, 4))
+        ctk.CTkLabel(
+            content,
+            text="先选择应用角色，再从远端音色库选择音色；保存后立即生效。",
+            font=(GUI_FONT_FAMILY, 11),
+            text_color=SECONDARY_TEXT,
+        ).pack(anchor="w", padx=18, pady=(0, 12))
+
+        role_row = ctk.CTkFrame(content, fg_color="transparent")
+        role_row.pack(fill="x", padx=18, pady=(0, 10))
+        ctk.CTkLabel(
+            role_row,
+            text="应用角色",
+            width=90,
+            anchor="w",
+            font=(GUI_FONT_FAMILY, 12, "bold"),
+            text_color=MAIN_TEXT,
+        ).pack(side="left")
+        self._voice_profile_identity_names = {
+            "nanny": "智能保姆",
+            "mother": "母亲",
+            "father": "父亲",
+        }
+        self._voice_profile_role_name_to_id = {
+            name: identity_id
+            for identity_id, name in self._voice_profile_identity_names.items()
+        }
+        role_names = list(self._voice_profile_role_name_to_id)
+        self._voice_profile_role_combo = ctk.CTkComboBox(
+            role_row,
+            values=role_names,
+            command=self._on_voice_profile_role_changed,
+            state="readonly",
+            width=240,
+            height=32,
+            font=(GUI_FONT_FAMILY, 11),
+            dropdown_font=(GUI_FONT_FAMILY, 11),
+            fg_color="#FFFFFF",
+            border_color=BORDER_COLOR,
+            button_color=SECONDARY_COLOR,
+            button_hover_color="#A9DCD7",
+            text_color=MAIN_TEXT,
+        )
+        self._voice_profile_role_combo.pack(side="left")
+        self._voice_profile_role_combo.set(
+            self._voice_profile_identity_names.get(self.current_identity, "智能保姆")
+        )
+
+        self._voice_profile_mapping_label = ctk.CTkLabel(
+            content,
+            text="当前映射：正在读取...",
+            font=(GUI_FONT_FAMILY, 11),
+            text_color=SECONDARY_TEXT,
+            wraplength=690,
+            justify="left",
+        )
+        self._voice_profile_mapping_label.pack(anchor="w", padx=18, pady=(0, 8))
+
+        ctk.CTkLabel(
+            content,
+            text="选择音色",
+            font=(GUI_FONT_FAMILY, 12, "bold"),
+            text_color=MAIN_TEXT,
+        ).pack(anchor="w", padx=18, pady=(2, 6))
+
+        self._voice_profile_voice_var = ctk.StringVar(value="")
+        self._voice_profile_voice_scroll = ctk.CTkScrollableFrame(
+            content,
+            fg_color="#FAFCFC",
+            corner_radius=6,
+            border_width=1,
+            border_color=BORDER_COLOR,
+            height=250,
+        )
+        self._voice_profile_voice_scroll.pack(
+            fill="both",
+            expand=True,
+            padx=18,
+            pady=(0, 10),
+        )
+        ctk.CTkLabel(
+            self._voice_profile_voice_scroll,
+            text="正在加载远端音色...",
+            font=(GUI_FONT_FAMILY, 11),
+            text_color=SECONDARY_TEXT,
+        ).pack(anchor="w", padx=10, pady=12)
+
+        self._voice_profile_status_label = ctk.CTkLabel(
+            content,
+            text="正在连接远端音色库...",
+            font=(GUI_FONT_FAMILY, 11),
+            text_color=SECONDARY_TEXT,
+            wraplength=690,
+            justify="left",
+        )
+        self._voice_profile_status_label.pack(anchor="w", padx=18, pady=(0, 8))
+
+        controls = ctk.CTkFrame(content, fg_color="transparent")
+        controls.pack(fill="x", padx=18, pady=(2, 16))
+        self._voice_profile_refresh_btn = ctk.CTkButton(
+            controls,
+            text="刷新音色库",
+            command=self._refresh_voice_profile_settings,
+            width=120,
+            height=34,
+            fg_color=SECONDARY_COLOR,
+            hover_color="#A9DCD7",
+            text_color=MAIN_TEXT,
+            font=(GUI_FONT_FAMILY, 11, "bold"),
+        )
+        self._voice_profile_refresh_btn.pack(side="left")
+        self._voice_profile_save_btn = ctk.CTkButton(
+            controls,
+            text="保存并应用",
+            command=self._save_voice_profile_settings,
+            width=120,
+            height=34,
+            fg_color=PRIMARY_COLOR,
+            hover_color="#F0B8CD",
+            text_color=MAIN_TEXT,
+            font=(GUI_FONT_FAMILY, 11, "bold"),
+        )
+        self._voice_profile_save_btn.pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            controls,
+            text="关闭",
+            command=self.hide_voice_profile_settings,
+            width=90,
+            height=34,
+            fg_color="#FFFFFF",
+            hover_color="#F3F3F3",
+            text_color=MAIN_TEXT,
+            border_width=1,
+            border_color=BORDER_COLOR,
+            font=(GUI_FONT_FAMILY, 11),
+        ).pack(side="right")
+
+        self._refresh_voice_profile_settings()
+
+    def hide_voice_profile_settings(self):
+        window = self._voice_profile_window
+        self._voice_profile_window = None
+        self._voice_profile_status_label = None
+        self._voice_profile_mapping_label = None
+        self._voice_profile_role_combo = None
+        self._voice_profile_role_name_to_id = {}
+        self._voice_profile_identity_names = {}
+        self._voice_profile_voice_scroll = None
+        self._voice_profile_voice_var = None
+        self._voice_profile_voice_buttons = []
+        self._voice_profile_available_ids = set()
+        self._voice_profile_original_mappings = {}
+        self._voice_profile_loading = False
+        try:
+            if window is not None and window.winfo_exists():
+                window.destroy()
+        except Exception:
+            pass
+
+    def _refresh_voice_profile_settings(self):
+        if self._voice_profile_loading:
+            return
+        try:
+            self._ui_ensure_baby_system()
+            system = self._system
+        except Exception as exc:
+            self._set_voice_profile_status(f"初始化音色设置失败: {exc}", ERROR_COLOR)
+            return
+
+        self._voice_profile_loading = True
+        self._set_voice_profile_controls_enabled(False)
+        self._set_voice_profile_status("正在从远端数据库读取音色列表...", SECONDARY_TEXT)
+
+        def _worker():
+            try:
+                snapshot = system.get_identity_voice_settings(refresh=True)
+                self.after(0, lambda data=snapshot: self._apply_voice_profile_snapshot(data))
+            except Exception as exc:
+                self.after(
+                    0,
+                    lambda message=str(exc): self._finish_voice_profile_error(message),
+                )
+
+        threading.Thread(
+            target=_worker,
+            daemon=True,
+            name="VoiceProfileCatalogThread",
+        ).start()
+
+    def _apply_voice_profile_snapshot(self, snapshot, success_message=""):
+        options = list(snapshot.get("options") or [])
+        mappings = dict(snapshot.get("mappings") or {})
+        scroll = self._voice_profile_voice_scroll
+        if scroll is None:
+            return
+
+        for child in scroll.winfo_children():
+            child.destroy()
+        self._voice_profile_voice_buttons = []
+        self._voice_profile_available_ids = set()
+
+        for option in options:
+            voice_id = str(option.get("voice_id") or "").strip()
+            label = str(option.get("label") or voice_id).strip()
+            if not voice_id or not label:
+                continue
+            self._voice_profile_available_ids.add(voice_id)
+            button = ctk.CTkRadioButton(
+                scroll,
+                text=label,
+                variable=self._voice_profile_voice_var,
+                value=voice_id,
+                command=self._on_voice_profile_voice_changed,
+                width=650,
+                height=30,
+                font=(GUI_FONT_FAMILY, 11),
+                text_color=MAIN_TEXT,
+                fg_color=PRIMARY_COLOR,
+                hover_color=SECONDARY_COLOR,
+            )
+            button.pack(fill="x", padx=10, pady=4)
+            self._voice_profile_voice_buttons.append(button)
+
+        if not self._voice_profile_voice_buttons:
+            ctk.CTkLabel(
+                scroll,
+                text="远端音色库为空，请先在后端创建音色。",
+                font=(GUI_FONT_FAMILY, 11),
+                text_color=WARNING_COLOR,
+            ).pack(anchor="w", padx=10, pady=12)
+
+        self._voice_profile_original_mappings = mappings
+        self._voice_profile_loading = False
+        self._set_voice_profile_controls_enabled(True)
+        self._sync_voice_profile_role_selection()
+
+        missing = list(snapshot.get("missing_identity_ids") or [])
+        if success_message:
+            status = success_message
+            color = SUCCESS_COLOR
+        elif missing:
+            names = "、".join(
+                self._voice_profile_identity_names.get(item, item)
+                for item in missing
+            )
+            status = (
+                f"已读取 {len(self._voice_profile_available_ids)} 个远端音色；"
+                f"{names} 当前音色已失效，可选择角色后重新配置。"
+            )
+            color = WARNING_COLOR
+        else:
+            status = (
+                f"已读取 {len(self._voice_profile_available_ids)} 个远端音色，"
+                "可使用鼠标滚轮上下查看。"
+            )
+            color = SUCCESS_COLOR
+        self._set_voice_profile_status(status, color)
+
+    def _selected_voice_profile_identity_id(self):
+        combo = self._voice_profile_role_combo
+        if combo is None:
+            return ""
+        return self._voice_profile_role_name_to_id.get(str(combo.get() or "").strip(), "")
+
+    def _on_voice_profile_role_changed(self, _selected_name=None):
+        self._sync_voice_profile_role_selection()
+
+    def _sync_voice_profile_role_selection(self):
+        identity_id = self._selected_voice_profile_identity_id()
+        voice_id = str(self._voice_profile_original_mappings.get(identity_id) or "").strip()
+        if self._voice_profile_voice_var is not None:
+            self._voice_profile_voice_var.set(
+                voice_id if voice_id in self._voice_profile_available_ids else ""
+            )
+        identity_name = self._voice_profile_identity_names.get(identity_id, identity_id)
+        label = self._voice_profile_mapping_label
+        if label is None:
+            return
+        if not voice_id:
+            text = f"当前映射：{identity_name}尚未配置音色"
+            color = WARNING_COLOR
+        elif voice_id not in self._voice_profile_available_ids:
+            text = f"当前映射：{identity_name} -> {voice_id}（远端已失效）"
+            color = WARNING_COLOR
+        else:
+            text = f"当前映射：{identity_name} -> {voice_id}"
+            color = SECONDARY_TEXT
+        try:
+            if label.winfo_exists():
+                label.configure(text=normalize_gui_text(text), text_color=color)
+        except Exception:
+            pass
+
+    def _on_voice_profile_voice_changed(self):
+        identity_id = self._selected_voice_profile_identity_id()
+        voice_id = ""
+        if self._voice_profile_voice_var is not None:
+            voice_id = str(self._voice_profile_voice_var.get() or "").strip()
+        identity_name = self._voice_profile_identity_names.get(identity_id, identity_id)
+        if identity_name and voice_id:
+            self._set_voice_profile_status(
+                f"已选择 {identity_name} -> {voice_id}，点击“保存并应用”生效。",
+                SECONDARY_TEXT,
+            )
+
+    def _save_voice_profile_settings(self):
+        if self._voice_profile_loading:
+            return
+        identity_id = self._selected_voice_profile_identity_id()
+        voice_id = ""
+        if self._voice_profile_voice_var is not None:
+            voice_id = str(self._voice_profile_voice_var.get() or "").strip()
+        if not identity_id:
+            self._set_voice_profile_status("请选择要应用音色的角色。", ERROR_COLOR)
+            return
+        if not voice_id or voice_id not in self._voice_profile_available_ids:
+            self._set_voice_profile_status("请从远端音色列表选择一个有效音色。", ERROR_COLOR)
+            return
+        if voice_id == self._voice_profile_original_mappings.get(identity_id):
+            self._set_voice_profile_status("该角色已经使用这个音色。", SECONDARY_TEXT)
+            return
+
+        system = getattr(self, "_system", None)
+        if system is None:
+            self._set_voice_profile_status("系统尚未初始化。", ERROR_COLOR)
+            return
+        self._voice_profile_loading = True
+        self._set_voice_profile_controls_enabled(False)
+        identity_name = self._voice_profile_identity_names.get(identity_id, identity_id)
+        self._set_voice_profile_status(
+            f"正在保存并应用 {identity_name} 音色...",
+            SECONDARY_TEXT,
+        )
+
+        def _worker():
+            try:
+                snapshot = system.save_identity_voice_settings({identity_id: voice_id})
+                self.after(
+                    0,
+                    lambda data=snapshot: self._apply_voice_profile_snapshot(
+                        data,
+                        success_message=f"{identity_name}音色已保存并立即生效。",
+                    ),
+                )
+            except Exception as exc:
+                self.after(
+                    0,
+                    lambda message=str(exc): self._finish_voice_profile_error(message),
+                )
+
+        threading.Thread(
+            target=_worker,
+            daemon=True,
+            name="VoiceProfileSaveThread",
+        ).start()
+
+    def _finish_voice_profile_error(self, message):
+        self._voice_profile_loading = False
+        self._set_voice_profile_controls_enabled(True)
+        self._set_voice_profile_status(message, ERROR_COLOR)
+
+    def _set_voice_profile_controls_enabled(self, enabled):
+        button_state = "normal" if enabled else "disabled"
+        for name in ("_voice_profile_refresh_btn", "_voice_profile_save_btn"):
+            button = getattr(self, name, None)
+            try:
+                if button is not None and button.winfo_exists():
+                    button.configure(state=button_state)
+            except Exception:
+                pass
+        combo = self._voice_profile_role_combo
+        try:
+            if combo is not None and combo.winfo_exists():
+                combo.configure(state="readonly" if enabled else "disabled")
+        except Exception:
+            pass
+        for button in self._voice_profile_voice_buttons:
+            try:
+                if button.winfo_exists():
+                    button.configure(state=button_state)
+            except Exception:
+                pass
+
+    def _set_voice_profile_status(self, text, color):
+        label = self._voice_profile_status_label
+        try:
+            if label is not None and label.winfo_exists():
+                label.configure(text=normalize_gui_text(text), text_color=color)
+        except Exception:
+            pass
 
     def _setup_baby_state_simulation_block(self):
         """设置婴儿状态模拟按钮区域"""
@@ -877,7 +1327,15 @@ class SmartCribApp(ctk.CTk):
             "   - 小度小度\n"
             "   - 宝宝助手\n"
             "   - 智能保姆\n\n"
-            "唤醒后可说\n\n"
+            "音色切换（支持近义表达）\n\n"
+            "   - 切换为父亲音色 / 换成爸爸的声音 / 使用爹地声线\n"
+            "   - 切换为母亲音色 / 换成妈妈的声音 / 用妈咪说话\n"
+            "   - 切换为保姆音色 / 换成保姆阿姨的声音 / 使用育儿嫂角色\n\n"
+            "组合指令（可连续执行）\n\n"
+            "   - 切换成妈妈音色并把声音调低\n"
+            "   - 用爸爸声音并播放下一首\n"
+            "   - 声音调大一点，然后换成保姆音色\n\n"
+            "音乐与故事\n\n"
             "   - 播放音乐\n"
             "   - 播放睡眠音乐 / 播放睡眠第一首 / 来点哄睡音乐\n"
             "   - 播放学习音乐 / 播放学习第一首\n"
@@ -893,7 +1351,7 @@ class SmartCribApp(ctk.CTk):
         self.hide_music_voice_tips()
 
         tip = ctk.CTkToplevel(self)
-        tip.title("音乐语音指令")
+        tip.title("语音指令")
         tip.resizable(False, False)
         tip.attributes("-topmost", True)
         tip.configure(fg_color=MAIN_BACKGROUND)
@@ -917,7 +1375,7 @@ class SmartCribApp(ctk.CTk):
 
         ctk.CTkLabel(
             title_row,
-            text="音乐语音指令 Tips",
+            text="语音指令 Tips",
             font=(GUI_FONT_FAMILY, 14, "bold"),
             text_color=MAIN_TEXT,
         ).pack(side="left")
@@ -1379,6 +1837,7 @@ class SmartCribApp(ctk.CTk):
     def on_close(self):
         self.is_monitoring = False
         self.hide_music_voice_tips()
+        self.hide_voice_profile_settings()
         self._release_video_capture_async()
 
         def _cleanup_system():

@@ -10,3 +10,12 @@ logs/
 .venv_windows_backup_*/
 *.log
 *.pid
+*.swp
+*.codex_bak*
+*.codex_bak_*
+config.json.codex_bak*
+services/**/*.codex_bak*
+backups/codex_*/
+test.wav
+hardware_test_*.csv
+verify_by_evidence*.py

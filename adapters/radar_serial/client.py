@@ -102,9 +102,11 @@ class RadarSensorData:
 
     # 睡眠综合状态 (0x84 0x0C)
     sleep_comprehensive: dict = field(default_factory=dict)
+    sleep_data_seen: bool = False
 
     # 雷达状态
-    system_initialized: bool = False
+    # None means the module has not reported this optional status yet.
+    system_initialized: Optional[bool] = None
     radar_in_range: bool = True
 
     def to_dict(self) -> Dict:
@@ -121,6 +123,8 @@ class RadarSensorData:
             "bed_status": self.bed_status,
             "sleep_status": self.sleep_status,
             "sleep_quality_score": self.sleep_quality_score,
+            "sleep_data_seen": self.sleep_data_seen,
+            "sleep_comprehensive": dict(self.sleep_comprehensive),
             "position": {
                 "x": self.human_position_x,
                 "y": self.human_position_y,
@@ -139,7 +143,11 @@ class RadarSensorData:
 
     def is_valid_presence(self) -> bool:
         """判断雷达是否检测到有效人体存在（用于过滤无人环境的误报）"""
-        return self.presence_status == 1 and self.system_initialized and self.radar_in_range
+        return (
+            self.presence_status == 1
+            and self.system_initialized is True
+            and self.radar_in_range
+        )
 
     def to_vital_signs(self) -> "RadarVitalSigns":
         """转换为统一模型 RadarVitalSigns"""
@@ -595,24 +603,25 @@ class R60ABD1SerialClient:
 
     def _parse_sleep_frame(self, command: int, data: bytes) -> bool:
         """解析睡眠监测帧"""
+        parsed = False
         if command == 0x01 and data:  # 入床/离床状态
             self._latest_data.bed_status = data[0]
-            return True
+            parsed = True
         elif command == 0x02 and data:  # 睡眠状态
             self._latest_data.sleep_status = data[0]
-            return True
+            parsed = True
         elif command == 0x03 and len(data) >= 2:  # 清醒时长
             self._latest_data.awake_duration = (data[0] << 8) | data[1]
-            return True
+            parsed = True
         elif command == 0x04 and len(data) >= 2:  # 浅睡时长
             self._latest_data.light_sleep_duration = (data[0] << 8) | data[1]
-            return True
+            parsed = True
         elif command == 0x05 and len(data) >= 2:  # 深睡时长
             self._latest_data.deep_sleep_duration = (data[0] << 8) | data[1]
-            return True
+            parsed = True
         elif command == 0x06 and data:  # 睡眠质量评分
             self._latest_data.sleep_quality_score = data[0]
-            return True
+            parsed = True
         elif command == 0x0C and len(data) == 8:  # 睡眠综合状态
             self._latest_data.sleep_comprehensive = {
                 "presence": data[0],
@@ -624,8 +633,11 @@ class R60ABD1SerialClient:
                 "small_movement_ratio": data[6],
                 "apnea_count": data[7]
             }
-            return True
-        return False
+            parsed = True
+
+        if parsed:
+            self._latest_data.sleep_data_seen = True
+        return parsed
 
     @staticmethod
     def _parse_signed_16bit(high: int, low: int) -> int:

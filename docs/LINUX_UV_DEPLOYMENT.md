@@ -18,7 +18,7 @@ cd /home/rpdzkj/babyagent/baby_agent_system唤醒对接视觉2.0/baby_agent_syst
 bash setup.sh
 uv run python -m py_compile main.py
 uv run python -m py_compile core/*.py
-uv run python test_imports.py
+uv run python tests/smoke/import_smoke.py
 ```
 
 ## 注意事项

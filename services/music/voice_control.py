@@ -38,6 +38,10 @@ from core.script_runtime_config import (
     music_local_root,
     music_manifest_path,
 )
+try:
+    from services.audio.llm_factory import build_chat_completion_service
+except ImportError:
+    build_chat_completion_service = None
 
 load_project_env(PROJECT_ROOT)
 
@@ -52,6 +56,30 @@ LOCAL_FALLBACK_SCENE_ORDER = ("learn", "sleep", "play")
 # 语音「上一首/下一首」与 UI 播放器：按此顺序串联各场景 manifest 曲目（与 LOCAL_FALLBACK 无关）
 DEFAULT_UNIFIED_PLAYLIST_SCENE_ORDER = ("learn", "play", "sleep")
 WAKE_WORD_PREFIXES = ("小宝助手", "小宝", "宝宝助手", "小度小度", "智能保姆")
+MEMORY_QUERY_KEYWORDS = (
+    "记录",
+    "长记忆",
+    "记忆",
+    "之前",
+    "以前",
+    "最近",
+    "上次",
+    "一次",
+    "什么时间",
+    "什么时候",
+    "几点",
+    "多久",
+    "有没有",
+    "是否有",
+    "是什么状态",
+    "什么状态",
+    "状态是什么",
+    "风险记录",
+    "危险记录",
+    "哭闹记录",
+    "睡眠记录",
+)
+SCENE_MEDIA_KEYWORDS = ("睡眠音乐", "睡觉音乐", "玩耍音乐", "游戏音乐", "学习音乐", "白噪音", "摇篮曲", "儿歌")
 SAFE_STORY_FALLBACK = (
     "从前有一只小兔子，住在软软的草地旁。晚上，月亮升起来了，小兔子和小星星说晚安，"
     "又把自己的小毯子盖好。风轻轻吹过，小兔子听见树叶沙沙响，觉得很安心。"
@@ -75,6 +103,14 @@ def log(message: str) -> None:
 
 def scene_label(scene: str) -> str:
     return SCENE_LABELS.get(scene, scene or "默认音乐")
+
+
+def is_context_memory_query(command: str) -> bool:
+    if not command:
+        return False
+    if any(k in command for k in SCENE_MEDIA_KEYWORDS):
+        return False
+    return any(k in command for k in MEMORY_QUERY_KEYWORDS)
 
 
 def normalize_music_command(command: str) -> str:
@@ -121,26 +157,18 @@ def contains_unsafe_story_content(text: str) -> bool:
 
 
 def _chat_completion_text(config: dict[str, Any], messages: list[dict[str, str]], temperature: float, max_tokens: int) -> str:
+    if build_chat_completion_service is None:
+        return ""
     llm_cfg = config.get("llm", {})
-    api_url = llm_cfg.get("api_url", "")
-    if not api_url:
+    if not llm_cfg.get("api_url") and not llm_cfg.get("base_url"):
         return ""
-    payload = {
-        "model": llm_cfg.get("model", "qwen2.5-instruct"),
-        "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "stream": False,
-    }
-    response = requests.post(api_url, json=payload, timeout=int(llm_cfg.get("timeout", 15)))
-    if response.status_code != 200:
+    merged_cfg = dict(llm_cfg)
+    merged_cfg["temperature"] = temperature
+    merged_cfg["max_tokens"] = max_tokens
+    try:
+        return build_chat_completion_service(merged_cfg).complete_messages_sync(messages)
+    except Exception:
         return ""
-    data = response.json()
-    choices = data.get("choices", [])
-    if not choices:
-        return ""
-    message = choices[0].get("message", {})
-    return str(message.get("content", "")).strip()
 
 
 def _extract_review_json(text: str) -> dict[str, Any]:
@@ -1082,6 +1110,8 @@ def parse_ordinal(text: str) -> int | None:
 
 def parse_music_command(command: str, default_scene: str) -> dict[str, Any]:
     compact = normalize_music_command(command)
+    if is_context_memory_query(compact):
+        return {"action": "unknown", "raw": command}
     index = parse_ordinal(compact)
     scene = infer_scene(compact, default_scene)
 

@@ -10,16 +10,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
-from adapters.external_api import ExternalApiClientFactory, JsonEndpoint
+from adapters.external_api import ExternalApiClientFactory, QueryEndpoint
 from config.device_identity import get_device_sn
 
 
 LogCallback = Callable[[str], None]
 SensorDataProvider = Callable[[], Mapping[str, Any] | None]
+BabyIdProvider = Callable[[], int | None]
 DEFAULT_STATUS_LOG_PATH = "logs/video_recognition_status.jsonl"
-DEFAULT_STATUS_LOG_UPLOAD_URL = "http://223.247.96.246:8123/api/v1/status/log"
-DEFAULT_STATUS_LOG_BABY_ID = 22
-DEFAULT_STATUS_LOG_DEVICE_ID = 49
+DEFAULT_STATUS_LOG_UPLOAD_URL = "http://223.247.96.246:8123/api/v1/sensor/status/upload"
 ALLOWED_STATUS_TYPES = frozenset({"sleeping", "awake", "playing", "crying", "danger"})
 STATUS_EXPRESSIONS = {
     "sleeping": "sleeping",
@@ -98,8 +97,7 @@ class VideoRecognitionStatusLogConfig:
 class VideoRecognitionStatusUploadConfig:
     enabled: bool = False
     url: str = DEFAULT_STATUS_LOG_UPLOAD_URL
-    baby_id: int = DEFAULT_STATUS_LOG_BABY_ID
-    device_id: int = DEFAULT_STATUS_LOG_DEVICE_ID
+    baby_id: int | None = None
     timeout_sec: float = 5.0
     max_queue_size: int = 100
     error_log_interval_sec: float = 30.0
@@ -120,12 +118,7 @@ class VideoRecognitionStatusUploadConfig:
             baby_id=_to_int(
                 os.getenv("BABY_VIDEO_STATUS_LOG_BABY_ID", "").strip()
                 or vision_cfg.get("status_log_baby_id"),
-                DEFAULT_STATUS_LOG_BABY_ID,
-            ),
-            device_id=_to_int(
-                os.getenv("BABY_VIDEO_STATUS_LOG_DEVICE_ID", "").strip()
-                or vision_cfg.get("status_log_device_id"),
-                DEFAULT_STATUS_LOG_DEVICE_ID,
+                0,
             ),
             timeout_sec=max(
                 0.5,
@@ -164,12 +157,14 @@ class VideoRecognitionStatusUploadWorker:
     def __init__(
         self,
         *,
-        endpoint: JsonEndpoint,
+        endpoint: QueryEndpoint,
         config: VideoRecognitionStatusUploadConfig,
+        baby_id_provider: BabyIdProvider | None = None,
         log_callback: LogCallback | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.config = config
+        self.baby_id_provider = baby_id_provider
         self.log_callback = log_callback
         self._condition = threading.Condition()
         self._queue: deque[dict[str, Any]] = deque(maxlen=config.max_queue_size)
@@ -183,16 +178,22 @@ class VideoRecognitionStatusUploadWorker:
         cls,
         vision_cfg: Mapping[str, Any],
         *,
+        baby_id_provider: BabyIdProvider | None = None,
         log_callback: LogCallback | None = None,
     ) -> "VideoRecognitionStatusUploadWorker":
         config = VideoRecognitionStatusUploadConfig.from_mapping(vision_cfg)
-        endpoint = ExternalApiClientFactory(log_callback=log_callback).json_endpoint(
+        endpoint = ExternalApiClientFactory(log_callback=log_callback).query_endpoint(
             name="视频识别状态日志上传",
             url=config.url,
             method="POST",
             timeout_sec=config.timeout_sec,
         )
-        return cls(endpoint=endpoint, config=config, log_callback=log_callback)
+        return cls(
+            endpoint=endpoint,
+            config=config,
+            baby_id_provider=baby_id_provider,
+            log_callback=log_callback,
+        )
 
     def start(self) -> bool:
         if not self.config.enabled:
@@ -271,8 +272,7 @@ class VideoRecognitionStatusUploadWorker:
         )
         if status_type is None:
             return None
-        return {
-            "baby_id": self.config.baby_id,
+        payload = {
             "device_sn": get_device_sn(),
             "status_type": status_type,
             "status_level": _status_level(status_type, record.get("status_level")),
@@ -284,6 +284,18 @@ class VideoRecognitionStatusUploadWorker:
             "pose_status": status_type,
             "expression": _status_expression(status_type, record.get("expression")),
         }
+        baby_id = self.resolve_baby_id()
+        if baby_id is not None:
+            payload["baby_id"] = baby_id
+        return payload
+
+    def resolve_baby_id(self) -> int | None:
+        if self.baby_id_provider is not None:
+            try:
+                return _to_positive_int(self.baby_id_provider())
+            except Exception:
+                return None
+        return _to_positive_int(self.config.baby_id)
 
     def _log_error_throttled(self, message: str) -> None:
         now = time.time()
@@ -306,11 +318,13 @@ class VideoRecognitionStatusLogger:
         *,
         upload_worker: VideoRecognitionStatusUploadWorker | None = None,
         sensor_data_provider: SensorDataProvider | None = None,
+        baby_id_provider: BabyIdProvider | None = None,
         log_callback: LogCallback | None = None,
     ) -> None:
         self.config = config or VideoRecognitionStatusLogConfig()
         self.upload_worker = upload_worker
         self.sensor_data_provider = sensor_data_provider
+        self.baby_id_provider = baby_id_provider
         self.log_callback = log_callback
         self.path = Path(self.config.path)
         self._lock = threading.Lock()
@@ -386,9 +400,7 @@ class VideoRecognitionStatusLogger:
         )
         if status_type is None:
             return None
-        baby_id = DEFAULT_STATUS_LOG_BABY_ID
-        if self.upload_worker:
-            baby_id = self.upload_worker.config.baby_id
+        baby_id = self._resolve_baby_id()
         return {
             "baby_id": baby_id,
             "device_sn": get_device_sn(),
@@ -404,6 +416,16 @@ class VideoRecognitionStatusLogger:
             "pose_status": status_type,
             "expression": _status_expression(status_type, event_data.get("expression")),
         }
+
+    def _resolve_baby_id(self) -> int | None:
+        if self.baby_id_provider is not None:
+            try:
+                return _to_positive_int(self.baby_id_provider())
+            except Exception:
+                return None
+        if self.upload_worker:
+            return self.upload_worker.resolve_baby_id()
+        return None
 
     def _tail_lines(self, limit: int) -> Iterable[str]:
         with self.path.open("r", encoding="utf-8") as file_obj:
@@ -509,6 +531,11 @@ def _to_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _to_positive_int(value: Any) -> int | None:
+    parsed = _to_int(value, 0)
+    return parsed if parsed > 0 else None
 
 
 def _to_optional_int(value: Any) -> int | None:

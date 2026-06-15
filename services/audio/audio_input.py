@@ -40,10 +40,20 @@ def load_compatible_vad_model():
 
 
 class MicMonitor:
-    def __init__(self, device_index: int, assistant, frame_length=512, max_seconds=20):
+    def __init__(
+        self,
+        device_index: int,
+        assistant,
+        frame_length=512,
+        max_seconds=20,
+        read_error_limit=3,
+        read_error_log_interval_sec=5.0,
+    ):
         self.device_index = device_index
         self.frame_length = frame_length
         self.assistant = assistant
+        self.read_error_limit = max(1, int(read_error_limit))
+        self.read_error_log_interval_sec = max(0.5, float(read_error_log_interval_sec))
 
         self.sample_rate = 16000
         self._running = False
@@ -54,6 +64,8 @@ class MicMonitor:
         self._last_frame_time = 0.0
         self._frames_written = 0
         self._start_error = ""
+        self._consecutive_read_errors = 0
+        self._last_read_error_log_time = 0.0
 
         self._buf_lock = threading.Lock()
         self._buf = np.zeros(int(self.sample_rate * max_seconds), dtype=np.float32)
@@ -76,6 +88,8 @@ class MicMonitor:
                 return False
             self._running = True
             self._last_frame_time = time.time()
+            self._consecutive_read_errors = 0
+            self._last_read_error_log_time = 0.0
             self._thread = threading.Thread(target=self._run, daemon=True, name="MicMonitor")
             self._thread.start()
             self.assistant.log("麦克风后台采集已启动")
@@ -94,6 +108,7 @@ class MicMonitor:
                 with self._state_lock:
                     self._frames_written += len(audio)
                     self._last_frame_time = time.time()
+                    self._consecutive_read_errors = 0
                 self._vad_frame_counter += 1
                 if self._vad_frame_counter % 2 == 0:
                     try:
@@ -101,10 +116,32 @@ class MicMonitor:
                     except Exception as e:
                         self.assistant.log(f"MicMonitor 单帧异常: {e}")
             except Exception as e:
+                now = time.time()
+                should_recover = False
+                should_log = False
                 with self._state_lock:
-                    if self._running:
-                        self.assistant.log(f"MicMonitor 错误: {e}")
-                time.sleep(0.05)
+                    if not self._running:
+                        break
+                    self._consecutive_read_errors += 1
+                    self._start_error = str(e)
+                    should_recover = self._consecutive_read_errors >= self.read_error_limit
+                    should_log = (
+                        self._consecutive_read_errors == 1
+                        or now - self._last_read_error_log_time >= self.read_error_log_interval_sec
+                    )
+                    if should_log:
+                        self._last_read_error_log_time = now
+                    if should_recover:
+                        self._running = False
+                if should_log:
+                    self.assistant.log(
+                        f"MicMonitor 读取失败({self._consecutive_read_errors}/{self.read_error_limit}): {e}"
+                    )
+                if should_recover:
+                    self.assistant.log("麦克风连续读取失败，已释放当前设备，下一轮将自动重连")
+                    self._close_recorder()
+                    break
+                time.sleep(0.1)
 
     def stop(self):
         with self._state_lock:

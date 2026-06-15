@@ -21,7 +21,9 @@
     "wake_words_path": "config/wake_words.json",
     "wake_max_prefix_chars": 4,
     "wake_fuzzy_distance": 1,
-    "wake_debug_log_text": true
+    "wake_debug_log_text": true,
+    "mic_read_error_limit": 3,
+    "mic_read_error_log_interval_sec": 5.0
   },
   "audio_input": {
     "device_index": 0,
@@ -29,7 +31,11 @@
   },
   "audio_output": {
     "master_volume": 1.0,
-    "step": 0.12
+    "step": 0.12,
+    "keep_hdmi_active": true,
+    "hdmi_sink_keyword": "hdmi",
+    "restore_suspend_on_stop": true,
+    "keepalive_command_timeout_sec": 3.0
   },
   "asr": {
     "api_url": "http://223.247.96.246:30021/speech-to-text",
@@ -56,7 +62,8 @@
       "sichuan": "sichuan",
       "yunnan": "yunnan",
       "cantonese": "cantonese"
-    }
+    },
+    "websocket_fallback_http_on_empty": false
   },
   "music": {
     "manifest_path": "music_manifest.json",
@@ -81,6 +88,20 @@
     "human_voice_command": {
       "device_index": 4
     }
+  },
+  "device": {
+    "name": "宝宝婴儿床",
+    "model": "BB-Pro-V1"
+  },
+  "hardware_api": {
+    "enabled": true,
+    "base_url": "http://223.247.96.246:8123/api/v1",
+    "register_enabled": true,
+    "heartbeat_enabled": true,
+    "heartbeat_interval_sec": 60.0,
+    "timeout_sec": 5.0,
+    "error_log_interval_sec": 30.0,
+    "stop_join_timeout_sec": 2.0
   },
   "cloud_music": {
     "enabled": true,
@@ -115,7 +136,6 @@
     "upload_url": "http://223.247.96.246:30001/vlm_api/upload",
     "video_upload_enabled": true,
     "video_upload_url": "http://223.247.96.246:8123/api/v1/video/upload",
-    "video_upload_device_id": "R60ABD2",
     "video_upload_timeout_sec": 30.0,
     "event_video_upload_enabled": true,
     "event_video_upload_duration_sec": 4.0,
@@ -135,9 +155,7 @@
     "status_log_enabled": true,
     "status_log_path": "logs/video_recognition_status.jsonl",
     "status_log_upload_enabled": true,
-    "status_log_upload_url": "http://223.247.96.246:8123/api/v1/status/log",
-    "status_log_baby_id": 22,
-    "status_log_device_id": 49,
+    "status_log_upload_url": "http://223.247.96.246:8123/api/v1/sensor/status/upload",
     "status_log_upload_timeout_sec": 5.0,
     "status_log_upload_queue_size": 100,
     "list_url": "http://223.247.96.246:30006/api/faceunderstand/list",
@@ -192,8 +210,6 @@
     "api_url": "http://223.247.96.246:30006/api/r60abd1/get_by_deviceid/R60ABD1",
     "upload_enabled": true,
     "upload_url": "http://223.247.96.246:8123/api/v1/sensor/upload",
-    "upload_device_id": 22,
-    "upload_baby_id": 92,
     "upload_interval_sec": 5.0,
     "upload_timeout_sec": 5.0,
     "upload_error_log_interval_sec": 30.0,
@@ -203,7 +219,28 @@
     "max_update_interval_sec": 60.0,
     "historical_after_sec": 3600.0,
     "error_log_interval_sec": 30.0,
-    "stop_join_timeout_sec": 2.0
+    "stop_join_timeout_sec": 2.0,
+    "upload_policy": {
+      "enabled": true,
+      "stable_upload_interval_sec": 60.0,
+      "risk_upload_interval_sec": 5.0,
+      "unknown_upload_interval_sec": 300.0,
+      "log_decisions": true,
+      "sleep_confirm_sec": 10.0,
+      "absence_confirm_sec": 5.0,
+      "awake_confirm_sec": 3.0,
+      "active_confirm_sec": 3.0,
+      "risk_confirm_sec": 0.0,
+      "movement_sleep_max": 15,
+      "movement_active_threshold": 70,
+      "movement_risk_threshold": 90,
+      "heart_rate_low": 50,
+      "heart_rate_high": 180,
+      "trust_bed_status": false,
+      "memory_event": {
+        "enabled": true
+      }
+    }
   },
   "tts": {
     "api_url": "http://223.247.96.246:30028/v1/audio/generate_speech",
@@ -297,5 +334,20 @@
         "dad"
       ]
     }
+  },
+  "long_memory": {
+    "enabled": true,
+    "api_url": "http://223.247.96.246:8122/memory",
+    "timeout": 5,
+    "cache_ttl_sec": 60,
+    "max_items": 8,
+    "max_context_chars": 3000,
+    "cache_file": "long_memory/memory_latest.json",
+    "device_sn_param": "profile"
+  },
+  "identity_voice_mapping": {
+    "catalog_api_url": "http://223.247.96.246:30028/v1/audio/get_voices",
+    "mapping_file": "config/voice_identity_mappings.json",
+    "request_timeout_sec": 5.0
   }
 }

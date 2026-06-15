@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 import hashlib
 import re
 import json
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from importlib import resources
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -28,11 +28,16 @@ from config.settings import SOOTHING_AUDIO_DIR, PARENT_VOICE_FILE
 from config.settings import SOOTHING_COMMANDS_CHANNEL
 from config.baby_state_config import BabyStateConfig
 from core.local_tts import speak_text_locally
+from services.memory import LongMemoryService
+from services.audio.asr_service import should_fallback_http_after_ws
 from services.audio import (
     ASRService,
+    CommandUnderstandingService,
     DialogueService,
     MicMonitor,
     PlaybackReferenceBuffer,
+    VoiceAction,
+    VoiceIdentityCommandService,
     is_valid_tts_audio,
     load_compatible_vad_model,
     normalize_tts_text,
@@ -96,6 +101,7 @@ class IntegratedVoiceAssistant:
         self.identity_switch_notify = identity_switch_notify
         self.user_task_hooks = user_task_hooks
         self.asr_service = ASRService(self)
+        self.command_understanding = CommandUnderstandingService()
         self.dialogue_service = DialogueService(self)
         self.running_flag = False
 
@@ -106,6 +112,11 @@ class IntegratedVoiceAssistant:
         self.llm_config = self.config["llm"]
         self.asr_config = self.config["asr"]
         self.tts_config = self.config["tts"]
+        self.long_memory_service = LongMemoryService.from_app_config(
+            self.config,
+            project_root=Path(__file__).resolve().parents[1],
+            log_callback=self.log,
+        )
         self.wake_words = self._load_wake_words()
         self.wake_matcher = WakeWordMatcher(
             self.wake_words,
@@ -125,6 +136,9 @@ class IntegratedVoiceAssistant:
         self.iflytek_cfg = iflytek_cfg
         self._ifly_ws_asr_enabled = bool(iflytek_cfg.get("websocket_asr_enabled", False))
         self._ifly_ws_fallback_http = bool(iflytek_cfg.get("websocket_fallback_http", True))
+        self._ifly_ws_fallback_http_on_empty = bool(
+            iflytek_cfg.get("websocket_fallback_http_on_empty", False)
+        )
         self._ifly_ws_asr_effective = False
         if self._ifly_ws_asr_enabled:
             try:
@@ -200,7 +214,16 @@ class IntegratedVoiceAssistant:
         )
         frame_length = int(self.voice_config.get("pv_frame_length", 512))
         self._mic_vad_stride = max(1, int(self.voice_config.get("vad_process_stride", 2)))
-        self.mic = MicMonitor(device_index=device_index, assistant=self, frame_length=frame_length, max_seconds=25)
+        self.mic = MicMonitor(
+            device_index=device_index,
+            assistant=self,
+            frame_length=frame_length,
+            max_seconds=25,
+            read_error_limit=int(self.voice_config.get("mic_read_error_limit", 3)),
+            read_error_log_interval_sec=float(
+                self.voice_config.get("mic_read_error_log_interval_sec", 5.0)
+            ),
+        )
         self._mic_retry_after = 0.0
         self._mic_retry_interval = float(self.voice_config.get("mic_retry_interval", 2.0))
         self._mic_ready_logged = False
@@ -398,6 +421,10 @@ class IntegratedVoiceAssistant:
         self.identity_list = identities_config.get("list", [])
         self.identity_keywords = identities_config.get("identity_keywords", {})
         self.switch_commands = identities_config.get("switch_commands", ["切换到", "换成", "换到"])
+        self.identity_command_service = VoiceIdentityCommandService.from_config(identities_config)
+        self.command_understanding = CommandUnderstandingService(
+            identity_command_service=self.identity_command_service,
+        )
         default_identity = identities_config.get("default", "nanny")
         
         self.log(f"[DEBUG] identity_list length: {len(self.identity_list)}")
@@ -446,7 +473,10 @@ class IntegratedVoiceAssistant:
                 continue
             try:
                 response = requests.get(url.rsplit("/", 1)[0] if name != "ASR" else url, timeout=3)
-                self.log(f"[服务测试] {name}: HTTP {response.status_code}")
+                if response.status_code in {404, 405}:
+                    self.log(f"[服务测试] {name}: 端点可达（GET 不用于业务调用）")
+                else:
+                    self.log(f"[服务测试] {name}: HTTP {response.status_code}")
             except requests.RequestException as e:
                 self.log(f"[服务测试] {name}: 请求失败 {e}")
 
@@ -497,12 +527,157 @@ class IntegratedVoiceAssistant:
         command = text or ""
         if "故事" in command or "讲" in command:
             return "story"
-        music_keywords = ("音乐", "播放", "暂停", "继续", "停止", "下一首", "上一首", "切歌")
+        music_keywords = ("音乐", "播放", "暂停", "继续", "停止", "下一首", "上一首", "切歌", "换一首", "换一个", "不好听", "不喜欢")
         if any(keyword in command for keyword in music_keywords):
             return "music"
+        volume_keywords = ("音量", "声音", "大声", "小声", "声点", "低点", "高点")
+        if any(keyword in command for keyword in volume_keywords):
+            return "volume"
         return "voice_command"
 
+    def _direct_user_task_kind_for_actions(self, text: str, actions: list[VoiceAction]) -> str:
+        if any(action.action == "tell_story" for action in actions):
+            return "story"
+        if any(action.domain == "identity" for action in actions):
+            return "identity"
+        if any(action.domain == "music" for action in actions):
+            return "music"
+        if any(action.domain == "volume" for action in actions):
+            return "volume"
+        return self._direct_user_task_kind(text)
+
+    def _volume_action_reply(self, action: VoiceAction) -> str:
+        if action.action == "volume_set":
+            target = max(10, min(100, int(action.value or 100)))
+            volume = self.set_master_volume(target / 100.0)
+            return f"系统提示音量已调到{int(volume * 100)}%"
+        if action.action == "volume_min":
+            volume = self.set_master_volume(0.2)
+            return f"系统提示音量已调到{int(volume * 100)}%"
+        if action.action == "volume_max":
+            volume = self.set_master_volume(1.0)
+            return f"系统提示音量已调到{int(volume * 100)}%"
+        if action.action == "volume_down":
+            volume = self.adjust_master_volume(-self.master_volume_step)
+            return f"系统提示音量低一些，现在是{int(volume * 100)}%"
+        if action.action == "volume_up":
+            volume = self.adjust_master_volume(self.master_volume_step)
+            return f"系统提示音量高一些，现在是{int(volume * 100)}%"
+        return ""
+
+    async def _execute_understood_action(self, action: VoiceAction, trace=None):
+        if action.domain == "volume":
+            return self._volume_action_reply(action)
+
+        if action.domain == "identity":
+            identity_id = str(action.target or "").strip()
+            if not identity_id or not self.switch_identity(identity_id):
+                return None
+            if self.identity_switch_notify:
+                try:
+                    self.identity_switch_notify(identity_id)
+                except Exception as exc:
+                    self.log(f"同步界面音色失败: {exc}")
+            self._log_voice_latency(trace, "identity_switch_done", identity=identity_id)
+            return f"已切换为{self.current_identity_name}音色"
+
+        if not self.command_callback:
+            return None
+
+        result = self.command_callback(action.to_command_dict())
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    def _merge_direct_command_replies(self, replies: list[str]) -> str | None:
+        clean_replies: list[str] = []
+        seen: set[str] = set()
+        for reply in replies:
+            text = str(reply or "").strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            clean_replies.append(text)
+        if not clean_replies:
+            return None
+        if len(clean_replies) == 1:
+            return clean_replies[0]
+        return "，".join(reply.rstrip("。.!！") for reply in clean_replies) + "。"
+
     async def _try_handle_direct_command(self, text: str, trace=None) -> bool:
+        understanding = self.command_understanding.understand(text, default_scene=self.music_default_scene)
+        if understanding.actions:
+            actionable = [
+                action
+                for action in understanding.actions
+                if action.domain in {"volume", "identity"} or self.command_callback
+            ]
+            if not actionable:
+                return False
+
+            direct_started = time.perf_counter()
+            action_names = ",".join(action.action for action in actionable)
+            self._log_voice_latency(
+                trace,
+                "direct_command_understood",
+                text_len=len(text or ""),
+                action_count=len(actionable),
+                actions=action_names,
+            )
+            token = None
+            begin_task = None
+            end_task = None
+            handled = False
+            replies: list[str] = []
+            if self.user_task_hooks:
+                begin_task, end_task = self.user_task_hooks
+                try:
+                    token = begin_task(self._direct_user_task_kind_for_actions(text, actionable), text or "")
+                except Exception as e:
+                    self.log(f"user task begin failed: {e}")
+            try:
+                for action in actionable:
+                    result = await self._execute_understood_action(action, trace=trace)
+                    if result:
+                        handled = True
+                        if isinstance(result, str):
+                            replies.append(result)
+                    elif action.domain == "volume":
+                        handled = True
+                if not handled:
+                    self._log_voice_latency(
+                        trace,
+                        "direct_command_miss",
+                        elapsed_ms=f"{(time.perf_counter() - direct_started) * 1000:.0f}",
+                    )
+                    return False
+                self._log_voice_latency(
+                    trace,
+                    "direct_command_done",
+                    elapsed_ms=f"{(time.perf_counter() - direct_started) * 1000:.0f}",
+                    result_type="multi_intent" if len(actionable) > 1 else "direct_intent",
+                    response_len=sum(len(reply) for reply in replies),
+                )
+                reply = self._merge_direct_command_replies(replies)
+                if reply:
+                    await self.speak_async(f"好的，{reply}", trace=trace)
+                return True
+            except Exception as e:
+                self.log(f"直接指令处理失败: {e}")
+                self._log_voice_latency(trace, "direct_command_error", error=type(e).__name__)
+                await self.speak_async("指令处理失败，请稍后再试", trace=trace)
+                return True
+            finally:
+                if token and end_task:
+                    try:
+                        end_task(token)
+                    except Exception as e:
+                        self.log(f"user task end failed: {e}")
+
+        if self.command_understanding.should_bypass_direct_command(text):
+            self._log_voice_latency(trace, "direct_command_bypass_context_query", text_len=len(text or ""))
+            return False
+
         volume_reply = self._volume_command_reply(text)
         if volume_reply:
             self._log_voice_latency(trace, "volume_command", text_len=len(text or ""))
@@ -613,6 +788,19 @@ class IntegratedVoiceAssistant:
 
         return True
 
+    def set_identity_voice_map(self, mappings: Mapping[str, str]):
+        """热更新身份到 voice_id 的映射，不改变人设提示词。"""
+        changed = False
+        for identity_id, voice_id in mappings.items():
+            key = str(identity_id or "").strip()
+            value = str(voice_id or "").strip()
+            if key in self.identities and value:
+                self.identities[key]["voice_id"] = value
+                changed = True
+        if changed and self.current_identity_id in self.identities:
+            self._update_identity()
+        return {key: value.get("voice_id", "") for key, value in self.identities.items()}
+
     def switch_identity(self, identity_id: str) -> bool:
         if identity_id in self.identities:
             old_name = self.current_identity_name
@@ -644,31 +832,14 @@ class IntegratedVoiceAssistant:
         }
 
     def detect_identity_switch(self, text: str):
-        if not text:
+        intent = self.identity_command_service.detect(text)
+        if intent is None:
             return None
-
-        text_stripped = text.strip()
-        if not text_stripped:
-            return None
-
-        text_lower = text_stripped.lower()
-
-        for cmd in self.switch_commands:
-            if cmd in text_stripped:
-                cmd_lower = cmd.lower()
-                cmd_pos = text_lower.find(cmd_lower)
-                if cmd_pos == -1:
-                    continue
-
-                text_after_cmd = text_lower[cmd_pos + len(cmd):]
-
-                for identity_id, keywords in self.identity_keywords.items():
-                    for keyword in keywords:
-                        keyword_lower = keyword.lower()
-                        if keyword_lower in text_after_cmd:
-                            return identity_id
-
-        return None
+        self.log(
+            f"[IdentityCommand] matched identity={intent.identity_id} "
+            f"alias={intent.matched_alias} score={intent.score:.2f} fuzzy={intent.fuzzy}"
+        )
+        return intent.identity_id
 
     def _load_config(self, config_path):
         default_config = {
@@ -1125,6 +1296,7 @@ class IntegratedVoiceAssistant:
             )
             # 科大讯飞 WebSocket 听写（方言等）：仅在三要素齐全且配置开启时启用，避免无凭证时每句都报错
             if self._ifly_ws_asr_effective:
+                ws_failed = False
                 try:
                     from core.iflytek_ws_asr import transcribe_numpy_with_config
 
@@ -1150,17 +1322,20 @@ class IntegratedVoiceAssistant:
                         )
                         return ws_text
                 except Exception as e:
+                    ws_failed = True
                     self.log(f"讯飞 WebSocket ASR 失败: {e}")
                     self._log_voice_latency(trace, "asr_ws_error", error=type(e).__name__)
-                if not self._ifly_ws_fallback_http:
-                    self.log(
-                        "ASR：讯飞 WebSocket 得到空文本或报错，且 iflytek.websocket_fallback_http=false，"
-                        "已跳过 HTTP 兜底，系统将提示「没听清」。请改为 true（推荐），或检查 .env 中 IFLYTEK_* 凭证与网络。"
-                    )
-                    self._log_voice_latency(trace, "asr_ws_empty_no_fallback")
+                if not should_fallback_http_after_ws(
+                    fallback_enabled=self._ifly_ws_fallback_http,
+                    ws_failed=ws_failed,
+                    fallback_on_empty=self._ifly_ws_fallback_http_on_empty,
+                ):
+                    reason = "error" if ws_failed else "empty"
+                    self.log("ASR：讯飞未返回有效文字，本轮不再二次识别")
+                    self._log_voice_latency(trace, "asr_ws_no_http_fallback", reason=reason)
                     return ""
-                self.log("ASR：讯飞 WebSocket 无有效文字，改用 asr.api_url HTTP 兜底")
-                self._log_voice_latency(trace, "asr_ws_fallback_http")
+                self.log("ASR：讯飞识别异常，改用 asr.api_url HTTP 兜底")
+                self._log_voice_latency(trace, "asr_ws_fallback_http", reason="error")
 
             try:
                 # 直接在内存中处理音频数据，避免临时文件操作
@@ -1279,7 +1454,7 @@ class IntegratedVoiceAssistant:
     def _llm_unavailable_reply(self) -> str:
         return "我听清了，但大模型服务现在暂时不可用，请稍后再试。"
 
-    async def call_llm_stream(self, text: str, trace=None):
+    def _current_llm_system_prompt(self) -> str:
         self._refresh_identity_from_ui()
         self.update_status("🧠 思考中...", "#a78bfa")
         system_prompt = self.current_system_prompt
@@ -1288,9 +1463,20 @@ class IntegratedVoiceAssistant:
             self.log(f"[DEBUG] current_system_prompt 为空，使用默认提示词")
         else:
             self.log(f"[DEBUG] 使用身份提示词，长度: {len(system_prompt)}")
-        
-        self.log(f"[DEBUG] 发送给LLM的提示词前100字: {system_prompt[:100]}")
-        
+        long_memory_context = ""
+        try:
+            long_memory_context = self.long_memory_service.context_text()
+        except Exception as e:
+            self.log(f"[长记忆] 构建上下文失败，已跳过: {type(e).__name__}: {e}")
+        if long_memory_context:
+            system_prompt = f"{system_prompt}\n\n{long_memory_context}"
+            self.log(f"[长记忆] 已注入参考上下文，长度={len(long_memory_context)}")
+        self.log(f"[DEBUG] 发送给LangChain LLM的提示词前100字: {system_prompt[:100]}")
+        return system_prompt
+
+    async def call_llm_stream(self, text: str, trace=None):
+        system_prompt = self._current_llm_system_prompt()
+
         payload = self._build_llm_payload(text, system_prompt, stream=True)
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=None)
         first_delta = False
@@ -1943,16 +2129,6 @@ class IntegratedVoiceAssistant:
         self._refresh_identity_from_ui()
         self.log(f"用户: {utter}")
 
-        identity_id = self.detect_identity_switch(utter)
-        if identity_id and self.switch_identity(identity_id):
-            if self.identity_switch_notify:
-                try:
-                    self.identity_switch_notify(identity_id)
-                except Exception:
-                    pass
-            await self.speak_async(f"已切换到{self.current_identity_name}身份", trace=trace)
-            await asyncio.sleep(self.music_unified_listen_gap_sec)
-            return
 
         if "退出" in utter:
             await self.speak_async("再见", trace=trace)
@@ -1996,16 +2172,6 @@ class IntegratedVoiceAssistant:
                     self.log(f"用户: {text}")
                     self._log_voice_latency(trace, "asr_text_ready", text_len=len(text))
 
-                    identity_id = self.detect_identity_switch(text)
-                    if identity_id:
-                        if self.switch_identity(identity_id):
-                            if self.identity_switch_notify:
-                                try:
-                                    self.identity_switch_notify(identity_id)
-                                except Exception:
-                                    pass
-                            await self.speak_async(f"已切换到{self.current_identity_name}身份", trace=trace)
-                        continue
 
                     if "退出" in text:
                         await self.speak_async("再见", trace=trace)
@@ -2268,6 +2434,15 @@ class VoiceAgent:
         except Exception as e:
             self.log(f"读取身份音色配置失败: {e}")
         return voices
+
+    def set_identity_voice_map(self, mappings: Mapping[str, str]):
+        """热更新被动状态播报使用的身份音色映射。"""
+        for identity_id, voice_id in mappings.items():
+            key = str(identity_id or "").strip()
+            value = str(voice_id or "").strip()
+            if key and value:
+                self.identity_voice_map[key] = value
+        return dict(self.identity_voice_map)
 
     def set_output_identity(self, identity_id: str):
         voice_id = self.identity_voice_map.get(str(identity_id or "").strip())

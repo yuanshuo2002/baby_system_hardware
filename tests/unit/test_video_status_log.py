@@ -29,6 +29,7 @@ class VideoRecognitionStatusLogTest(unittest.TestCase):
             log_path = Path(tmp_dir) / "video_status.jsonl"
             logger = VideoRecognitionStatusLogger(
                 VideoRecognitionStatusLogConfig(enabled=True, path=str(log_path)),
+                baby_id_provider=lambda: 111,
                 sensor_data_provider=lambda: {
                     "heart_rate": 78,
                     "breath_rate": 13,
@@ -53,7 +54,7 @@ class VideoRecognitionStatusLogTest(unittest.TestCase):
             records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(records), 1)
             record = records[0]
-            self.assertEqual(record["baby_id"], 22)
+            self.assertEqual(record["baby_id"], 111)
             self.assertEqual(record["device_sn"], "BB20240003")
             self.assertEqual(record["status_type"], "danger")
             self.assertEqual(record["status_level"], 2)
@@ -69,10 +70,9 @@ class VideoRecognitionStatusLogTest(unittest.TestCase):
             endpoint=endpoint,
             config=VideoRecognitionStatusUploadConfig(
                 enabled=True,
-                baby_id=22,
-                device_id=49,
                 timeout_sec=5,
             ),
+            baby_id_provider=lambda: 111,
         )
 
         submitted = worker.submit(
@@ -94,7 +94,7 @@ class VideoRecognitionStatusLogTest(unittest.TestCase):
             endpoint.payloads,
             [
                 {
-                    "baby_id": 22,
+                    "baby_id": 111,
                     "device_sn": "BB20240003",
                     "status_type": "playing",
                     "status_level": 1,
@@ -128,7 +128,26 @@ class VideoRecognitionStatusLogTest(unittest.TestCase):
             self.assertFalse(written)
             self.assertFalse(log_path.exists())
             self.assertFalse(worker.flush_once())
-            self.assertEqual(endpoint.payloads, [])
+        self.assertEqual(endpoint.payloads, [])
+
+    def test_status_upload_omits_baby_id_before_binding(self):
+        endpoint = FakeJsonEndpoint()
+        worker = VideoRecognitionStatusUploadWorker(
+            endpoint=endpoint,
+            config=VideoRecognitionStatusUploadConfig(enabled=True),
+            baby_id_provider=lambda: None,
+        )
+
+        self.assertTrue(
+            worker.submit(
+                {
+                    "status_type": "awake",
+                    "started_at": "2026-06-12T16:50:00",
+                }
+            )
+        )
+        self.assertTrue(worker.flush_once())
+        self.assertNotIn("baby_id", endpoint.payloads[0])
 
 
 if __name__ == "__main__":

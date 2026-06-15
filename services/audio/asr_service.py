@@ -5,6 +5,18 @@ from typing import Any
 import numpy as np
 
 
+def should_fallback_http_after_ws(
+    *,
+    fallback_enabled: bool,
+    ws_failed: bool,
+    fallback_on_empty: bool,
+) -> bool:
+    """Return whether HTTP ASR should run after the WebSocket attempt."""
+    if not fallback_enabled:
+        return False
+    return bool(ws_failed or fallback_on_empty)
+
+
 class ASRService:
     """Thin delegation boundary for the existing assistant ASR implementation."""
 

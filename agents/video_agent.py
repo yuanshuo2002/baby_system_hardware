@@ -24,7 +24,13 @@ from services.vision import (
 # 视频 Agent 协调层
 # ---------------------------------------------------------
 class VideoAgent:
-    def __init__(self, redis_client, log_callback, vision_config=None):
+    def __init__(
+        self,
+        redis_client,
+        log_callback,
+        vision_config=None,
+        baby_id_provider=None,
+    ):
         self.redis_client = redis_client
         self.log_callback = log_callback
         vc = vision_config or {}
@@ -83,12 +89,14 @@ class VideoAgent:
         )
         self.video_status_upload_worker = VideoRecognitionStatusUploadWorker.from_mapping(
             vc,
+            baby_id_provider=baby_id_provider,
             log_callback=self.log_msg,
         )
         self.video_status_upload_worker.start()
         self.video_status_logger = VideoRecognitionStatusLogger(
             VideoRecognitionStatusLogConfig.from_mapping(vc),
             upload_worker=self.video_status_upload_worker,
+            baby_id_provider=baby_id_provider,
             log_callback=self.log_msg,
         )
         self._text_overlay = CachedTextOverlayRenderer(

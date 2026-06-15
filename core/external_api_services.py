@@ -20,6 +20,11 @@ from adapters.radar_api import (
 )
 from adapters.radar_serial import RadarSerialDataClient
 from core.vision_api_client import VisionAPIClient
+from services.radar import (
+    MmWaveMemoryEventService,
+    MmWaveStateService,
+    MmWaveUploadPolicyService,
+)
 
 
 DEFAULT_VISION_LIST_URL = "http://223.247.96.246:30006/api/faceunderstand/list"
@@ -46,13 +51,26 @@ class ExternalApiServices:
         vision_update_callback: Callable[[List[Dict[str, Any]]], None],
         radar_update_callback: Callable[[Dict[str, Any]], None],
         danger_callback: Callable[[Dict[str, Any]], None],
+        baby_id_provider: Callable[[], int | None] | None = None,
     ):
         self.config = config or {}
         self.log_callback = log_callback
         self._radar_update_callback = radar_update_callback
+        self._baby_id_provider = baby_id_provider
 
         vision_cfg = self.config.get("vision_api", {}) or {}
         radar_cfg = self.config.get("radar", {}) or {}
+        radar_upload_policy_cfg = radar_cfg.get("upload_policy", {}) or {}
+
+        self.mmwave_state_service = MmWaveStateService.from_mapping(radar_upload_policy_cfg)
+        self.mmwave_upload_policy = MmWaveUploadPolicyService.from_mapping(
+            radar_upload_policy_cfg,
+            log_callback=log_callback,
+        )
+        self.mmwave_memory_event_service = MmWaveMemoryEventService.from_mapping(
+            radar_upload_policy_cfg,
+            log_callback=log_callback,
+        )
 
         self.api_client_factory = ExternalApiClientFactory(log_callback=log_callback)
         self.vision_api_client = VisionAPIClient(
@@ -99,6 +117,7 @@ class ExternalApiServices:
             mapper=RadarSensorPayloadMapper(
                 device_id=upload_cfg.device_id,
                 baby_id=upload_cfg.baby_id,
+                baby_id_provider=self._baby_id_provider,
             ),
             interval_sec=upload_cfg.interval_sec,
             error_log_interval_sec=upload_cfg.error_log_interval_sec,
@@ -130,13 +149,45 @@ class ExternalApiServices:
         )
 
     def _handle_radar_data(self, radar_data: Dict[str, Any]) -> None:
+        radar_snapshot = dict(radar_data)
+        state_result = None
+        memory_event = None
+
         try:
-            self._radar_update_callback(dict(radar_data))
+            state_result = self.mmwave_state_service.update(radar_snapshot)
+            memory_event = self.mmwave_memory_event_service.build_event(state_result)
+            ui_snapshot = dict(radar_snapshot)
+            ui_snapshot.update({
+                "mmwave_state": state_result.confirmed_state_id,
+                "mmwave_state_label": state_result.confirmed_state_label,
+                "mmwave_state_confidence": round(float(state_result.confidence), 3),
+                "mmwave_candidate_state": state_result.candidate.state_id,
+            })
+        except Exception as exc:
+            self.log_callback(f"毫米波状态识别失败，回退原始雷达数据: {exc}")
+            ui_snapshot = radar_snapshot
+
+        try:
+            self._radar_update_callback(ui_snapshot)
         except Exception as exc:
             self.log_callback(f"雷达界面数据回调失败: {exc}")
 
-        if self.radar_upload_worker:
-            self.radar_upload_worker.submit(radar_data)
+        if not self.radar_upload_worker:
+            return
+
+        if state_result is None:
+            self.radar_upload_worker.submit(radar_snapshot)
+            return
+
+        try:
+            decision = self.mmwave_upload_policy.decide(radar_snapshot, state_result, memory_event)
+        except Exception as exc:
+            self.log_callback(f"毫米波上传策略失败，回退原始上传: {exc}")
+            self.radar_upload_worker.submit(radar_snapshot)
+            return
+
+        if decision.should_upload:
+            self.radar_upload_worker.submit(decision.upload_data)
 
     def get_latest_radar_data(self) -> Dict[str, Any] | None:
         try:
@@ -200,7 +251,7 @@ class ExternalApiServices:
             self._run_health_check(check)
 
     def _build_health_checks(self) -> List[ServiceHealthCheck]:
-        tts_cfg = self.config.get("tts", {}) or {}
+        voice_mapping_cfg = self.config.get("identity_voice_mapping", {}) or {}
         llm_cfg = self.config.get("llm", {}) or {}
 
         checks = [ServiceHealthCheck("视觉列表", "GET", self.vision_api_client.api_url)]
@@ -209,15 +260,9 @@ class ExternalApiServices:
 
         checks.extend([
             ServiceHealthCheck(
-                "TTS",
-                "POST",
-                self._env_or_config("BABY_TTS_API_URL", tts_cfg.get("api_url"), ""),
-                {
-                    "input": "服务测试",
-                    "voice": "001",
-                    "response_format": "wav",
-                    "sample_rate": int(tts_cfg.get("sample_rate", 24000)),
-                },
+                "TTS 音色目录",
+                "GET",
+                str(voice_mapping_cfg.get("catalog_api_url", "") or ""),
             ),
             ServiceHealthCheck(
                 "LLM",

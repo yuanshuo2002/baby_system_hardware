@@ -58,23 +58,23 @@ python -m py_compile agents/ui_agent.py agents/voice_agent.py agents/video_agent
 python -m py_compile main.py core/*.py config/*.py
 
 # 运行导入测试
-python test_imports.py
+python tests/smoke/import_smoke.py
 
 # 运行系统测试（需要 Redis）
-python test_system.py
+python tests/integration/system_redis_integration.py
 
 # 运行 GUI 测试
-python test_gui.py
+python tests/hardware/gui_smoke.py
 
 # 运行模拟测试
-python tests/simulation_tests.py
+python tests/simulation/run_simulation.py
 
 # 运行单个测试函数
-python -c "from test_imports import test_imports; test_imports()"
+python -c "from tests.smoke.import_smoke import test_imports; test_imports()"
 
 # 运行特定测试文件
-python -m pytest tests/ -v                    # 所有测试
-python -m pytest tests/simulation_tests.py -v # 特定文件
+python -m pytest tests/unit tests/integration/test_remote_video_upload_client.py -v
+python tests/simulation/run_simulation.py
 ```
 
 ## Code Style Guidelines
@@ -234,5 +234,11 @@ baby_agent_system/
 ├── main.py                  # 系统入口
 ├── config.json              # 配置文件
 └── tests/
-    └── simulation_tests.py  # 模拟测试
+    ├── unit/                # 无外部依赖的单元测试
+    ├── integration/         # 网络、Redis 和外部服务联调
+    ├── hardware/            # GUI 和实体硬件测试
+    ├── smoke/               # 导入与对象创建冒烟测试
+    ├── performance/         # 性能与稳定性测试
+    ├── simulation/          # 事件模拟
+    └── manual/              # 人工验收说明
 ```

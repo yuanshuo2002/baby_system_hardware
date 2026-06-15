@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -7,7 +8,10 @@ from typing import Any, Callable
 from agents.notification_agent import NotificationAgent
 from agents.video_agent import VideoAgent
 from agents.voice_agent import VoiceAgent
+from adapters.cloud_api import HardwareApiClient
+from adapters.external_api import ExternalApiClientFactory
 from config.app_config import AppConfig
+from config.device_identity import get_device_sn
 from config.settings import (
     LANGGRAPH_INPUT_CHANNEL,
     NOTIFICATION_COMMANDS_CHANNEL,
@@ -17,6 +21,12 @@ from config.settings import (
 from core.external_api_services import ExternalApiServices
 from core.langgraph_orchestrator import LangGraphOrchestrator
 from core.redis_client import RedisClient
+from services.audio import HdmiAudioKeepAliveService, VoiceProfileService
+from services.device import (
+    DeviceBindingState,
+    DeviceLifecycleConfig,
+    DeviceLifecycleService,
+)
 
 
 class DeferredCallback:
@@ -57,6 +67,10 @@ class BabyAgentContainer:
     notification_agent: NotificationAgent
     orchestrator: LangGraphOrchestrator
     api_services: ExternalApiServices
+    device_binding_state: DeviceBindingState
+    device_lifecycle: DeviceLifecycleService
+    voice_profile_service: VoiceProfileService
+    hdmi_audio_keepalive: HdmiAudioKeepAliveService
     danger_callback: DeferredCallback
     _redis_bound: bool = False
 
@@ -95,6 +109,42 @@ def build_container(
     )
     ui_app.redis_client = redis_client
 
+    voice_profile_service = VoiceProfileService.from_app_config(
+        config,
+        project_root=root,
+    )
+    hdmi_audio_keepalive = HdmiAudioKeepAliveService.from_app_config(
+        config,
+        log_callback=ui_app.log_msg,
+    )
+    device_sn = get_device_sn()
+    hardware_api_cfg = config.get("hardware_api", {}) or {}
+    hardware_api_base_url = (
+        os.getenv("BABY_HARDWARE_API_BASE_URL", "").strip()
+        or str(hardware_api_cfg.get("base_url") or "http://223.247.96.246:8123/api/v1")
+    ).rstrip("/")
+    hardware_api_factory = ExternalApiClientFactory(log_callback=ui_app.log_msg)
+    hardware_api_client = HardwareApiClient(
+        factory=hardware_api_factory,
+        register_url=str(
+            hardware_api_cfg.get("register_url")
+            or f"{hardware_api_base_url}/device/register"
+        ),
+        heartbeat_url=str(
+            hardware_api_cfg.get("heartbeat_url")
+            or f"{hardware_api_base_url}/hardware/heartbeat"
+        ),
+        timeout_sec=max(0.5, float(hardware_api_cfg.get("timeout_sec", 5.0))),
+    )
+    device_binding_state = DeviceBindingState(device_sn)
+    device_lifecycle = DeviceLifecycleService(
+        client=hardware_api_client,
+        binding_state=device_binding_state,
+        device_sn=device_sn,
+        config=DeviceLifecycleConfig.from_mapping(config),
+        log_callback=ui_app.log_msg,
+    )
+
     vision_cfg = config.get("vision_api", {}) or {}
     if hasattr(ui_app, "apply_video_config"):
         ui_app.apply_video_config(vision_cfg)
@@ -103,6 +153,7 @@ def build_container(
         redis_client,
         ui_app.log_msg,
         vision_config=vision_cfg,
+        baby_id_provider=device_binding_state.get_baby_id,
     )
     voice_agent = VoiceAgent(
         redis_client,
@@ -110,6 +161,7 @@ def build_container(
         tts_provider=None,
         config_path=str(app_config.config_path),
     )
+    voice_agent.set_identity_voice_map(voice_profile_service.effective_mappings())
     voice_agent.set_output_identity(getattr(ui_app, "current_identity", "nanny"))
 
     notification_agent = NotificationAgent(redis_client, ui_app.log_msg)
@@ -121,6 +173,7 @@ def build_container(
         vision_update_callback=ui_app.update_vision_data,
         radar_update_callback=ui_app.update_radar_data,
         danger_callback=danger_callback,
+        baby_id_provider=device_binding_state.get_baby_id,
     )
     video_agent.set_status_context_provider(api_services.get_latest_radar_data)
 
@@ -136,5 +189,9 @@ def build_container(
         notification_agent=notification_agent,
         orchestrator=orchestrator,
         api_services=api_services,
+        device_binding_state=device_binding_state,
+        device_lifecycle=device_lifecycle,
+        voice_profile_service=voice_profile_service,
+        hdmi_audio_keepalive=hdmi_audio_keepalive,
         danger_callback=danger_callback,
     )

@@ -14,8 +14,8 @@
    本仓库 config 默认常为 `ws-api.xfyun.cn` + `/v2/iat`，两者不可混签。
 
 用法（项目根目录）
-  python scripts/iflytek_ws_handshake_test.py
-  python scripts/iflytek_ws_handshake_test.py --url "wss://iat.cn-huabei-1.xf-yun.com/v1?authorization=...&date=...&host=..."
+  python tests/integration/iflytek_ws_handshake.py
+  python tests/integration/iflytek_ws_handshake.py --url "wss://iat.cn-huabei-1.xf-yun.com/v1?authorization=...&date=...&host=..."
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from urllib.parse import unquote
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 

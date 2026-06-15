@@ -13,7 +13,7 @@
 2. 使用项目虚拟环境运行测试，不需要单独激活虚拟环境：
 
    ```powershell
-   .\.venv\Scripts\python.exe tests\stress_test.py --help
+   .\.venv\Scripts\python.exe tests\performance\stress_test.py --help
    ```
 
 3. 摄像头压力测试会独占摄像头。运行 `--mode camera` 前，请先关闭正在使用摄像头的主程序、会议软件、浏览器页面等。
@@ -23,7 +23,7 @@
 先跑 1 分钟合成视频流，确认测试脚本和视频处理链路能正常工作。当前默认按边缘设备优化为 20 FPS 预览、10 FPS 人脸检测：
 
 ```powershell
-.\.venv\Scripts\python.exe tests\stress_test.py --mode synthetic --duration 60 --process-video-agent --realtime --fps 20
+.\.venv\Scripts\python.exe tests\performance\stress_test.py --mode synthetic --duration 60 --process-video-agent --realtime --fps 20
 ```
 
 通过标准：
@@ -40,7 +40,7 @@
 只测试摄像头读取和基础颜色转换，不跑 `VideoAgent.process_frame`：
 
 ```powershell
-.\.venv\Scripts\python.exe tests\stress_test.py --mode camera --duration 300 --realtime --fps 15
+.\.venv\Scripts\python.exe tests\performance\stress_test.py --mode camera --duration 300 --realtime --fps 15
 ```
 
 ### 2. 摄像头 + 视频 Agent 处理
@@ -48,19 +48,19 @@
 这是最接近主程序摄像头预览压力的测试：
 
 ```powershell
-.\.venv\Scripts\python.exe tests\stress_test.py --mode camera --duration 300 --process-video-agent --realtime --fps 15
+.\.venv\Scripts\python.exe tests\performance\stress_test.py --mode camera --duration 300 --process-video-agent --realtime --fps 15
 ```
 
 RK3576 或 8GB 内存边缘板建议使用 20 FPS：
 
 ```powershell
-.\.venv\Scripts\python.exe tests\stress_test.py --mode camera --duration 300 --process-video-agent --realtime --fps 20
+.\.venv\Scripts\python.exe tests\performance\stress_test.py --mode camera --duration 300 --process-video-agent --realtime --fps 20
 ```
 
 建议至少跑 5 分钟；如果要验证长期稳定性，跑 30 到 60 分钟：
 
 ```powershell
-.\.venv\Scripts\python.exe tests\stress_test.py --mode camera --duration 3600 --process-video-agent --realtime --fps 15
+.\.venv\Scripts\python.exe tests\performance\stress_test.py --mode camera --duration 3600 --process-video-agent --realtime --fps 15
 ```
 
 ## 输出字段说明
